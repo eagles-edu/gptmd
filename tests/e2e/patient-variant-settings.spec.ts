@@ -29,6 +29,19 @@ test('system admin can edit and save draft settings for all ten variants', async
   ]
   let savedPayload: Record<string, unknown> | null = null
   let selectedTenant = ''
+  await page.addInitScript(() => {
+    const fallbackVoice = { name: 'GPTMD test fallback', lang: 'en-US', voiceURI: 'gptmd-test-fallback' }
+    Object.defineProperty(window, 'speechSynthesis', {
+      configurable: true,
+      value: {
+        getVoices: () => [fallbackVoice],
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        cancel: () => undefined,
+        speak: () => undefined
+      }
+    })
+  })
   await page.route('**/auth/v1/user', async (route) => route.fulfill({
     status: 200,
     contentType: 'application/json',

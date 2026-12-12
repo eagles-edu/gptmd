@@ -54,7 +54,23 @@ command and in continuous integration.
 
 1. Work from the Git worktree root: `/home/eaglesvn/dockerz/gptmd`.
 2. Read `persistence/AGENTS.md`, then search the four persistence documents for the task terms.
-3. Use the `gptmd-coding` Hermes profile for agent-driven coding. Keep the Codex app-server runtime selected for implementation sessions.
+3. Use the `gptmd-coding-fresh` Hermes profile for GPTMD agent-driven coding. Keep the Codex app-server runtime selected for implementation sessions; retain `gptmd-coding` as the prior profile for rollback.
+
+## Configure Hermes stdio environment values
+
+For every stdio MCP server, make each value under `env` a string. Quote YAML
+scalars that could otherwise parse as booleans, numbers, or null:
+
+```yaml
+env:
+  FEATURE_FLAG: "false"
+  PORT: "8000"
+  OPTIONAL_VALUE: "null"
+```
+
+Do not use native YAML booleans, numbers, or null values in a stdio server's
+`env` mapping. Check the parsed profile configuration before retrying a server
+that Hermes rejected for an invalid environment value.
 
 ## Verify the Nuxt project
 
