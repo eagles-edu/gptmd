@@ -127,7 +127,9 @@ test('allowlisted operator can inspect status/logs and submit confirmed fixed ac
   await page.goto('/')
   await authReady
   await expect(page.getByRole('button', { name: 'Checking workspace…' })).toHaveCount(0)
+  const adminAuthReady = page.waitForResponse((response) => response.url().endsWith('/auth/session'))
   await page.goto('/system-admin')
+  await adminAuthReady
   await page.getByRole('button', { name: 'Refresh system status' }).click()
   await expect(page.getByRole('status').filter({ hasText: 'Healthy' })).toBeVisible()
   await expect(page.getByRole('row', { name: /API active/ })).toBeVisible()
