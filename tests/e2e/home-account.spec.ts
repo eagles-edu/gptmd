@@ -704,6 +704,7 @@ test('customer administrator can change workspace entitlements with bounded cont
   await expect(completionPopup.getByText('learner-subject')).toBeVisible()
   await expect(completionPopup.getByText('15.5 minutes')).toBeVisible()
   await expect(completionPopup.getByText(/No CEU credit is awarded or represented/)).toBeVisible()
+  await completionPopup.close()
   await expect(page.getByText(/Minute values are estimates/)).toBeVisible()
   await page.getByRole('button', { name: 'Add group' }).click()
   await page.getByLabel('Group code').fill('gptnursing')
