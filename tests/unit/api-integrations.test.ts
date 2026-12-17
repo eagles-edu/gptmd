@@ -2418,6 +2418,35 @@ describe('GPTMD API integrations', () => {
     })
   })
 
+  it('rejects client-injected clinical actions, findings, and results before session work', async () => {
+    const submitPatientTurn = vi.fn()
+    const generatePatientTurn = vi.fn()
+    const dependencies = createDependencies({
+      generatePatientTurn,
+      sessionStore: createSessionStore({ submitPatientTurn })
+    })
+
+    await withApi(dependencies, async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/sessions/${'s'.repeat(43)}/turns`, {
+        method: 'POST', headers: authHeaders(),
+        body: JSON.stringify({
+          turnId: 'turn-injection-01', text: 'What happened?', modality: 'typed',
+          clinicalActions: [{ kind: 'order', testName: 'unapproved test', result: 'unapproved result' }],
+          supportedExamFindings: ['unapproved finding'],
+          supportedTestResults: [{ testName: 'unapproved test', result: 'unapproved result' }]
+        })
+      })
+
+      expect(response.status).toBe(400)
+      expect(await response.json()).toEqual({
+        error: 'Only turnId, text, and modality are supported for patient turns'
+      })
+    })
+
+    expect(submitPatientTurn).not.toHaveBeenCalled()
+    expect(generatePatientTurn).not.toHaveBeenCalled()
+  })
+
   it('fails closed when patient-turn token reservations are unavailable', async () => {
     const submitPatientTurn = vi.fn()
     const generatePatientTurn = vi.fn()

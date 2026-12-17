@@ -1225,7 +1225,7 @@ describe('serialized patient turns', () => {
     expect(stateStore.releaseTurnLock).toHaveBeenCalledTimes(5)
   })
 
-  it('retries invalid model facts and commits only a safe clarification after bounded failure', async () => {
+  it('rejects model-injected actions, findings, and results and commits only a safe clarification', async () => {
     let failAuditWrite!: (error: Error) => void
     const auditWritePending = new Promise<void>((_resolve, reject) => { failAuditWrite = reject })
     const appendAuditEvent = vi.fn(() => auditWritePending)
@@ -1273,7 +1273,10 @@ describe('serialized patient turns', () => {
       providerUsage: null,
       output: {
         patientResponse: 'I have a fever.', proposedFacts: [{ field: 'anyPain', value: 'No pain' }],
-        historyCoverage: ['anyPain'], disclosedHistoryFields: ['anyPain']
+        historyCoverage: ['anyPain'], disclosedHistoryFields: ['anyPain'],
+        clinicalActions: [{ kind: 'exam', status: 'completed', examName: 'unapproved exam', finding: 'unapproved finding' }],
+        supportedExamFindings: ['unapproved finding'],
+        supportedTestResults: [{ testName: 'unapproved test', result: 'unapproved result' }]
       }
     })
 
@@ -1286,7 +1289,7 @@ describe('serialized patient turns', () => {
       patientResponse: 'Sorry, could you please repeat or clarify that?', patientReportedFacts: [],
       patientReportedPainFacts: [],
       painHistoryCoverage: [],
-      painDisclosures: [],
+      painDisclosures: [], clinicalActions: [],
       historyCoverage: [], disclosedHistoryFields: [], disclosedFactIds: []
     }), [], undefined)
     expect(stateStore.releaseTurnLock).toHaveBeenCalledOnce()

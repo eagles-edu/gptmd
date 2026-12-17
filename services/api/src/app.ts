@@ -1775,6 +1775,12 @@ export function createApiApp(dependencies: ApiDependencies): Express {
       response.status(401).json({ error: 'Valid bearer authentication is required' })
       return
     }
+    const allowedTurnFields = new Set(['turnId', 'text', 'modality'])
+    if (!request.body || typeof request.body !== 'object' || Array.isArray(request.body) ||
+        Object.keys(request.body).some((field) => !allowedTurnFields.has(field))) {
+      response.status(400).json({ error: 'Only turnId, text, and modality are supported for patient turns' })
+      return
+    }
     if (!/^[A-Za-z0-9_-]{43}$/.test(sessionId)) {
       response.status(404).json({ error: 'Session not found' })
       return
