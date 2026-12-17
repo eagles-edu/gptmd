@@ -55,7 +55,16 @@ test('refreshes Supabase sessions on the server and keeps tokens out of browser-
   expect(await refreshStatus.json()).toEqual({ refreshCount: 1 })
   expect(await page.evaluate(() => document.cookie)).not.toContain('sb-localhost-auth-token')
   const cookies = await page.context().cookies(appOrigin)
-  expect(cookies.some((cookie) => cookie.name.startsWith('sb-localhost-auth-token') && cookie.httpOnly)).toBe(true)
+  const refreshedSupabaseCookie = cookies.find((cookie) => cookie.name === 'sb-localhost-auth-token')
+  expect(refreshedSupabaseCookie?.httpOnly).toBe(true)
+  expect(refreshedSupabaseCookie?.secure).toBe(true)
+  if (!refreshedSupabaseCookie) throw new Error('The refreshed Supabase session cookie was not returned')
+  const refreshedSupabaseSession = JSON.parse(
+    Buffer.from(refreshedSupabaseCookie.value.replace(/^base64-/, ''), 'base64url').toString('utf8')
+  ) as { refresh_token?: unknown; expires_at?: unknown }
+  expect(refreshedSupabaseSession.refresh_token).toBe('server-refresh-rotated-token')
+  expect(refreshedSupabaseSession.expires_at).toEqual(expect.any(Number))
+  expect(refreshedSupabaseSession.expires_at).toBeGreaterThan(Math.floor(Date.now() / 1_000))
   expect(cookies.find((cookie) => cookie.name === '__Host-gptmd_session')?.httpOnly).toBe(true)
   const renderedHtml = await page.content()
   expect(renderedHtml).not.toContain('server-refresh-expired-token')
