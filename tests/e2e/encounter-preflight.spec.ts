@@ -1163,6 +1163,168 @@ test('voice turns auto-send after seven seconds, confirm spoken phase changes, a
   expect(submittedTurns[1]?.text).toBe('Excuse me. Please write that down.')
 })
 
+test('records consented learner audio in ordered chunks and flushes on voice stop', async ({ page }) => {
+  test.setTimeout(45_000)
+  const sessionId = 'w'.repeat(43)
+  const recordingEvents: string[] = []
+  const uploadedChunks: Array<{ part: number; sequence: number; contentType: string }> = []
+  let consentPostCount = 0
+  let consentPersisted = false
+  await page.addInitScript(() => {
+    const pageWindow = window as Window & {
+      __emitRecordingChunk?: () => void
+      __recordingEvents?: string[]
+      __recordingBlobSizes?: number[]
+    }
+    class MockTrack extends EventTarget {
+      enabled = true
+      stop() { this.enabled = false; this.dispatchEvent(new Event('ended')) }
+    }
+    class MockDataChannel extends EventTarget {
+      readyState = 'open'
+      onopen: (() => void) | null = null
+      onmessage: ((event: { data: string }) => void) | null = null
+      send() {}
+      close() { this.readyState = 'closed'; this.dispatchEvent(new Event('close')) }
+    }
+    class MockPeerConnection extends EventTarget {
+      iceGatheringState = 'complete'
+      localDescription: { type: string; sdp: string } | null = null
+      private channel: MockDataChannel | undefined
+      createDataChannel() { this.channel = new MockDataChannel(); return this.channel }
+      addTrack() {}
+      async createOffer() { return { type: 'offer', sdp: 'mock-offer' } }
+      async setLocalDescription(description: { type: string; sdp: string }) { this.localDescription = description }
+      async setRemoteDescription() { this.channel?.onopen?.() }
+      close() {}
+    }
+    class MockMediaRecorder extends EventTarget {
+      static instances: MockMediaRecorder[] = []
+      static isTypeSupported(type: string) { return type === 'audio/webm;codecs=opus' }
+      state: RecordingState = 'inactive'
+      mimeType: string
+      constructor(_stream: MediaStream, options?: MediaRecorderOptions) {
+        super()
+        this.mimeType = options?.mimeType ?? 'audio/webm'
+        MockMediaRecorder.instances.push(this)
+      }
+      start(_timeslice?: number) {
+        this.state = 'recording'
+        pageWindow.__recordingEvents ??= []
+        pageWindow.__recordingEvents.push('started')
+      }
+      emitChunk() {
+        if (this.state !== 'recording') return
+        const event = new Event('dataavailable') as Event & { data: Blob }
+        const blob = new Blob(['learner-audio-sample'], { type: this.mimeType })
+        pageWindow.__recordingBlobSizes ??= []
+        pageWindow.__recordingBlobSizes.push(blob.size)
+        Object.defineProperty(event, 'data', { value: blob })
+        this.dispatchEvent(event)
+      }
+      stop() {
+        if (this.state !== 'recording') return
+        this.emitChunk()
+        this.state = 'inactive'
+        this.dispatchEvent(new Event('stop'))
+      }
+    }
+    Object.defineProperty(window, 'RTCPeerConnection', { configurable: true, value: MockPeerConnection })
+    Object.defineProperty(window, 'MediaRecorder', { configurable: true, value: MockMediaRecorder })
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: {
+      getUserMedia: async () => {
+        const track = new MockTrack()
+        return { getAudioTracks: () => [track], getTracks: () => [track] }
+      }
+    } })
+    Object.defineProperty(window, 'AudioContext', { configurable: true, value: class {
+      createAnalyser() { return { fftSize: 512, getByteTimeDomainData: (samples: Uint8Array) => samples.fill(128) } }
+      createMediaStreamSource() { return { connect: () => undefined } }
+      close() { return Promise.resolve() }
+    } })
+    pageWindow.__emitRecordingChunk = () => MockMediaRecorder.instances.at(-1)?.emitChunk()
+  })
+  await page.route('**/api/account/tenants', (route) => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({ memberships: [{ tenantId: 'tenant-test', role: 'learner', sessionsEnabled: true, responsesEnabled: true, audioTranscriptionAvailable: true }] })
+  }))
+  await page.route('**/api/encounters/current', (route) => route.fulfill({
+    status: 200, contentType: 'application/json', body: JSON.stringify({ encounter: null })
+  }))
+  await page.route('**/api/sessions', (route) => route.fulfill({
+    status: 201, contentType: 'application/json',
+    body: JSON.stringify({
+      sessionId, status: 'initializing', createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-01T00:00:00.000Z',
+      versions: { promptVersion: 'patient-scenario-prompt-v13', modelVersion: 'gpt-6-luna', schemaVersion: 8, policyVersion: 'patient-scenario-policy-v3' }
+    })
+  }))
+  await page.route(`**/api/sessions/${sessionId}/setup`, (route) => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({
+      sessionId, status: 'ready', createdAt: '2026-10-01T00:01:00.000Z',
+      patient: { fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average', reasonForVisit: 'Pelvic pain', vitalSigns: TEST_LEARNER_CHART_VITAL_SIGNS },
+      versions: { promptVersion: 'patient-scenario-prompt-v13', modelVersion: 'gpt-6-luna', schemaVersion: 8, policyVersion: 'patient-scenario-policy-v3' },
+      readiness: { profile: true, redis: true, conversation: true }
+    })
+  }))
+  await page.route(`**/api/sessions/${sessionId}/audio-recording/consent`, async (route) => {
+    if (route.request().method() === 'POST') {
+      consentPostCount += 1
+      expect(route.request().postDataJSON()).toEqual({ consentVersion: 'gptmd-two-sided-audio-v1' })
+      consentPersisted = true
+      recordingEvents.push('consent-saved')
+    }
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ consented: consentPersisted }) })
+  })
+  await page.route(`**/api/sessions/${sessionId}/audio-transcription`, (route) => route.fulfill({
+    status: 200, contentType: 'application/json', body: JSON.stringify({ answerSdp: 'mock-answer', maxDurationSeconds: 900 })
+  }))
+  await page.route(`**/api/sessions/${sessionId}/audio-recording/*/*`, async (route) => {
+    const match = new URL(route.request().url()).pathname.match(/\/audio-recording\/(\d+)\/(\d+)$/)
+    expect(match).not.toBeNull()
+    expect(consentPersisted).toBe(true)
+    uploadedChunks.push({
+      part: Number(match?.[1]), sequence: Number(match?.[2]),
+      contentType: route.request().headers()['content-type'] ?? ''
+    })
+    recordingEvents.push(`chunk-${match?.[2]}`)
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ saved: true }) })
+  })
+  await page.context().addCookies([{
+    name: 'sb-localhost-auth-token', value: makeAuthCookie(), url: preflightOrigin, sameSite: 'Lax'
+  }])
+
+  await page.goto('/encounter')
+  const dialog = page.getByRole('dialog', { name: 'Before you begin' })
+  await dialog.getByRole('radio', { name: /Voice conversation/ }).check()
+  await dialog.getByRole('checkbox', { name: /use fictional details only/i }).check()
+  await dialog.getByRole('checkbox', { name: /send my microphone audio to OpenAI/i }).check()
+  await expect(dialog.getByText(/recording both sides for a private download/i)).toBeVisible()
+  await dialog.getByRole('checkbox', { name: /recording both sides for a private download/i }).check()
+  await dialog.getByRole('button', { name: 'Allow microphone access' }).click()
+  await dialog.getByRole('button', { name: 'Continue with voice' }).click()
+  await page.getByRole('button', { name: 'Enter Room' }).click()
+  await page.getByRole('tab', { name: 'Interview' }).click()
+  await expect(page.getByRole('button', { name: 'End voice conversation' })).toBeVisible()
+  await expect(page.locator('.voice-listening-indicator')).toContainText(/listening/i)
+  await expect.poll(() => page.evaluate(() => (window as Window & { __recordingEvents?: string[] }).__recordingEvents ?? []))
+    .toEqual(['started'])
+  expect(recordingEvents).toEqual(['consent-saved'])
+  expect(consentPostCount).toBe(1)
+
+  await page.evaluate(() => (window as Window & { __emitRecordingChunk?: () => void }).__emitRecordingChunk?.())
+  await expect.poll(() => uploadedChunks.length).toBe(1)
+  expect(uploadedChunks[0]).toMatchObject({ part: 0, sequence: 0, contentType: 'audio/webm' })
+  await expect.poll(() => page.evaluate(() => (window as Window & { __recordingBlobSizes?: number[] }).__recordingBlobSizes ?? []))
+    .toEqual([Buffer.byteLength('learner-audio-sample')])
+  await page.getByRole('button', { name: 'End voice conversation' }).click()
+  await expect.poll(() => uploadedChunks.length).toBe(2)
+  expect(uploadedChunks[1]).toMatchObject({ part: 0, sequence: 1, contentType: 'audio/webm' })
+  await expect.poll(() => page.evaluate(() => (window as Window & { __recordingBlobSizes?: number[] }).__recordingBlobSizes ?? []))
+    .toEqual([Buffer.byteLength('learner-audio-sample'), Buffer.byteLength('learner-audio-sample')])
+  expect(recordingEvents).toEqual(['consent-saved', 'chunk-0', 'chunk-1'])
+})
+
 test('Realtime channel loss flushes one finalized utterance and leaves transcript conversation usable', async ({ page }) => {
   const sessionId = 'r'.repeat(43)
   const submittedTurns: Array<{ turnId: string; text: string; modality: string }> = []
