@@ -1,7 +1,33 @@
 import { createHash } from 'node:crypto'
+import type { IncrementResponse, Options, Store } from 'express-rate-limit'
 
 export interface RequestRateLimitStore {
   increment(key: string, windowSeconds: number): Promise<{ count: number; ttlSeconds: number }>
+}
+
+export class ExpressRedisRateLimitStore implements Store {
+  windowMs = 60_000
+
+  constructor(private readonly store: RequestRateLimitStore) {}
+
+  init(options: Options): void {
+    this.windowMs = options.windowMs
+  }
+
+  async increment(key: string): Promise<IncrementResponse> {
+    const result = await this.store.increment(
+      hashRateLimitKey('ip', key),
+      Math.ceil(this.windowMs / 1_000)
+    )
+    return {
+      totalHits: result.count,
+      resetTime: new Date(Date.now() + result.ttlSeconds * 1_000)
+    }
+  }
+
+  async decrement(_key: string): Promise<void> {}
+
+  async resetKey(_key: string): Promise<void> {}
 }
 
 export interface RequestRateLimitLimits {

@@ -1973,6 +1973,7 @@ describe('GPTMD API integrations', () => {
       })
       expect(response.status).toBe(201)
       expect(response.headers.get('access-control-allow-origin')).toBe('https://gptmd.example.test')
+      expect(response.headers.get('access-control-allow-credentials')).toBeNull()
       expect(sessionStore.createSession).toHaveBeenCalledWith(
         { subjectId: 'learner-1', tenantId: 'tenant-only', role: 'learner' },
         sessionVersions,

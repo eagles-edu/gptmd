@@ -1,7 +1,9 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import express, { type ErrorRequestHandler, type Express } from 'express'
+import { rateLimit } from 'express-rate-limit'
 import {
   DEFAULT_REQUEST_RATE_LIMITS,
+  ExpressRedisRateLimitStore,
   hashRateLimitKey,
   type RequestRateLimitLimits,
   type RequestRateLimitStore
@@ -236,6 +238,25 @@ export function createApiApp(dependencies: ApiDependencies): Express {
     dependencies.providerCapacityLimits ?? DEFAULT_PROVIDER_CAPACITY_LIMITS
   )
   const requestRateLimits = dependencies.requestRateLimitLimits ?? DEFAULT_REQUEST_RATE_LIMITS
+  const apiRequestRateLimiter = rateLimit({
+    ...(dependencies.requestRateLimitStore
+      ? { store: new ExpressRedisRateLimitStore(dependencies.requestRateLimitStore) }
+      : {}),
+    windowMs: requestRateLimits.windowSeconds * 1_000,
+    limit: requestRateLimits.perIp,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    handler: (_request, response) => {
+      response.status(429).json({ error: 'Too many requests; retry later' })
+    }
+  })
+  const rateLimitStoreErrorHandler: ErrorRequestHandler = (error, _request, response, next) => {
+    if (error) {
+      response.status(503).json({ error: 'Request rate limiting is unavailable' })
+      return
+    }
+    next()
+  }
   const authSessionCookieSecure = dependencies.authSessionCookieSecure ?? false
   const authSessionCookieName = authSessionCookieSecure ? '__Host-gptmd_session' : AUTH_SESSION_COOKIE_NAME
   const authCsrfCookieName = authSessionCookieSecure ? '__Host-gptmd_csrf' : AUTH_CSRF_COOKIE_NAME
@@ -255,7 +276,6 @@ export function createApiApp(dependencies: ApiDependencies): Express {
     }
     if (allowed && origin) {
       response.setHeader('Access-Control-Allow-Origin', origin)
-      response.setHeader('Access-Control-Allow-Credentials', 'true')
       response.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
       response.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Idempotency-Key, X-GPTMD-CSRF, X-GPTMD-Tenant-ID')
       response.setHeader('Access-Control-Expose-Headers', 'Server-Timing, X-Request-ID, X-GPTMD-Turn-ID, Content-Disposition')
@@ -263,25 +283,14 @@ export function createApiApp(dependencies: ApiDependencies): Express {
     }
     next()
   })
-  app.use('/api', async (request, response, next) => {
-    const rateLimitStore = dependencies.requestRateLimitStore
-    if (!rateLimitStore) {
+  app.use('/api', apiRequestRateLimiter)
+  app.use('/api', rateLimitStoreErrorHandler)
+  app.use('/api', (_request, response, next) => {
+    if (!dependencies.requestRateLimitStore) {
       response.status(503).json({ error: 'Request rate limiting is unavailable' })
       return
     }
-    const clientAddress = request.ip || request.socket.remoteAddress || 'unknown'
-    try {
-      const allowed = await applyRequestRateLimit(
-        rateLimitStore,
-        hashRateLimitKey('ip', clientAddress),
-        requestRateLimits.perIp,
-        requestRateLimits,
-        response
-      )
-      if (allowed) next()
-    } catch {
-      response.status(503).json({ error: 'Request rate limiting is unavailable' })
-    }
+    next()
   })
   app.use((request, response, next) => {
     if (request.method === 'OPTIONS') response.sendStatus(204)
