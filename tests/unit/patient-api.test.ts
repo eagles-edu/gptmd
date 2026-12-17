@@ -43,9 +43,9 @@ describe('patient API response contracts', () => {
       createdAt: '2026-10-01T00:00:00.000Z',
       updatedAt: '2026-10-01T00:00:00.000Z',
       versions: {
-        promptVersion: 'patient-scenario-prompt-v13',
+        promptVersion: 'patient-scenario-prompt-v24',
         modelVersion: 'gpt-6-luna',
-        schemaVersion: 8,
+        schemaVersion: 11,
         policyVersion: 'patient-scenario-policy-v3'
       }
     }

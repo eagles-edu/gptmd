@@ -1139,7 +1139,7 @@ export function createPostgresSessionStore(
                 status: 'duplicate', turnId: prior.turnId, sequence: prior.sequence,
                 patientResponse: prior.patientResponse,
                 addonSpendNotice: Boolean(ownerRow.addon_tokens_used && !ownerRow.addon_notice_acknowledged),
-                historyFacts: projectLearnerHistoryFacts(current.acceptedTurns)
+                historyFacts: projectLearnerHistoryFacts(current.acceptedTurns, current.profile, current.patientProfileId)
               }
             : 'conflict'
         }
@@ -1246,7 +1246,7 @@ export function createPostgresSessionStore(
           return {
             ...committed,
             addonSpendNotice: noticeRow?.addon_tokens_used === true && noticeRow.addon_notice_acknowledged !== true,
-            historyFacts: projectLearnerHistoryFacts([...current.acceptedTurns, turn])
+            historyFacts: projectLearnerHistoryFacts([...current.acceptedTurns, turn], current.profile, current.patientProfileId)
           }
         }
         if (committed.status === 'terminal') return 'not_ready'
@@ -1815,7 +1815,7 @@ export function createPostgresSessionStore(
           learnerMessage: turn.learnerMessage,
           patientResponse: turn.patientResponse
         })),
-        historyFacts: projectLearnerHistoryFacts(live.acceptedTurns),
+        historyFacts: projectLearnerHistoryFacts(live.acceptedTurns, live.profile, live.patientProfileId),
         localUtterances: localUtterancesQuery.rows.map((utterance) => LocalTranscriptUtteranceSchema.parse({
           utteranceId: utterance.utterance_id,
           ordinal: Number(utterance.ordinal),

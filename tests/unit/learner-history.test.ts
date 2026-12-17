@@ -64,4 +64,66 @@ describe('projectLearnerHistoryFacts', () => {
 
     expect(projectLearnerHistoryFacts([turn])).toEqual([])
   })
+
+  it('projects only known seed values whose matching field and seed ID were disclosed', () => {
+    const scenarioId = 'scenario-1'
+    const turn = {
+      turnId: 'turn-seed',
+      sequence: 3,
+      phase: 'history',
+      disclosedHistoryFields: ['patientConcern', 'allergies'],
+      disclosedFactIds: [`seed:${scenarioId}:patientConcern`, 'seed:wrong:allergies'],
+      patientReportedFacts: [],
+      patientReportedPainFacts: [],
+      painDisclosures: []
+    } as SessionTurn
+    const profile = {
+      history: [
+        { field: 'patientConcern', status: 'known', value: 'Worried about the pain.' },
+        { field: 'allergies', status: 'known', value: 'No known allergies.' }
+      ]
+    } as never
+
+    expect(projectLearnerHistoryFacts([turn], profile, scenarioId)).toEqual([{
+      factId: `seed:${scenarioId}:patientConcern`,
+      turnId: 'turn-seed',
+      turnSequence: 3,
+      field: 'patientConcern',
+      section: 'Symptoms and menstrual history',
+      value: 'Worried about the pain.',
+      painEpisodeId: null
+    }])
+  })
+
+  it('projects a seeded pain detail only when its episode-scoped seed ID was disclosed', () => {
+    const scenarioId = 'scenario-pain'
+    const factId = `seed:${scenarioId}:pain-1:painQuality`
+    const turn = {
+      turnId: 'turn-pain-seed',
+      sequence: 4,
+      phase: 'history',
+      disclosedHistoryFields: [],
+      disclosedFactIds: [],
+      patientReportedFacts: [],
+      patientReportedPainFacts: [],
+      painDisclosures: [{ painEpisodeId: 'pain-1', field: 'painQuality', factId }]
+    } as SessionTurn
+    const profile = {
+      history: [],
+      painEpisodes: [{
+        episodeId: 'pain-1', patientDescription: 'Pelvic pain', currentStatus: 'current',
+        details: [{ field: 'painQuality', status: 'known', value: 'Aching.' }]
+      }]
+    } as never
+
+    expect(projectLearnerHistoryFacts([turn], profile, scenarioId)).toEqual([{
+      factId,
+      turnId: 'turn-pain-seed',
+      turnSequence: 4,
+      field: 'painQuality',
+      section: 'Symptoms and menstrual history',
+      value: 'Aching.',
+      painEpisodeId: 'pain-1'
+    }])
+  })
 })

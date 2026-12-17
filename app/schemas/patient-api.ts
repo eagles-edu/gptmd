@@ -3,7 +3,7 @@ import { z } from 'zod'
 const SessionVersionPinsSchema = z.object({
   promptVersion: z.string().min(1),
   modelVersion: z.string().min(1),
-  schemaVersion: z.union([z.literal(8), z.literal(9)]),
+  schemaVersion: z.union([z.literal(8), z.literal(9), z.literal(10), z.literal(11)]),
   policyVersion: z.string().min(1)
 }).strict()
 

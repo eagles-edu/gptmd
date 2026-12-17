@@ -23,9 +23,13 @@ import { createSessionEventWorker } from '../services/api/src/session-event-work
 import { createSessionIdentityVerificationWorker } from '../services/api/src/session-identity-verification-worker.ts'
 import { PATIENT_TURN_SCHEMA_VERSION } from '../services/api/src/session-contracts.ts'
 import { makePainEpisode } from '../tests/fixtures/pain-episodes.ts'
-import { TEST_PATIENT_CONTEXT } from '../tests/fixtures/patient-context.ts'
 import { getE2ECertificate } from './e2e-certificate.mjs'
 import {
+  CompletePatientScenarioProfileSchema,
+  OBSTETRIC_COUNT_FIELDS,
+  PATIENT_CONTEXT_FIELDS,
+  PATIENT_DISCLOSURE_CONTEXT_FIELDS,
+  PATIENT_HISTORY_FIELDS,
   PATIENT_SCENARIO_POLICY_VERSION,
   PATIENT_SCENARIO_PROMPT_VERSION,
   PATIENT_SCENARIO_SCHEMA_VERSION,
@@ -36,6 +40,73 @@ const require = createRequire(new URL('../services/api/package.json', import.met
 const { Pool } = require('pg')
 const { createClient } = require('redis')
 const { unzipSync } = require('fflate')
+
+function createVerificationScenarioProfile(scenarioSeed, asOf) {
+  const contextRecord = (field) => ({
+    state: 'known',
+    detail: `Synthetic verification scenario fact for ${field}; no demographic inference is used.`,
+    basis: 'established_scenario_fact',
+    interviewRelevance: `This deterministic test record exercises the authored ${field} contract.`
+  })
+  const patientContext = {
+    ...Object.fromEntries(PATIENT_CONTEXT_FIELDS.map((field) => [field, contextRecord(field)])),
+    disclosureContext: Object.fromEntries(
+      PATIENT_DISCLOSURE_CONTEXT_FIELDS.map((field) => [field, contextRecord(`disclosureContext.${field}`)])
+    )
+  }
+  const priorMenstrualPeriod = new Date(asOf.getTime() - 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
+  const countFields = new Set(OBSTETRIC_COUNT_FIELDS)
+  const history = PATIENT_HISTORY_FIELDS.map((field) => {
+    if (field === 'patientConcern') {
+      return { field, status: 'known', value: 'I am worried about what is causing the pain.' }
+    }
+    if (field === 'sexualAbuseHistory') {
+      return scenarioIncludesSexualAbuseHistory(scenarioSeed)
+        ? {
+            field, status: 'known',
+            value: 'The fictional patient reports a prior history; current effects are not established.'
+          }
+        : { field, status: 'negative', value: 'No history of sexual abuse.' }
+    }
+    if (countFields.has(field)) return { field, status: 'known', value: 0 }
+    if (field === 'lastMenstrualPeriod') return { field, status: 'known', value: priorMenstrualPeriod }
+    return { field, status: 'known', value: `Synthetic individually authored test fact for ${field}.` }
+  })
+  const profile = {
+    fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average',
+    reasonForVisit: 'Pelvic pain', diagnosis: 'Endometriosis', painHistoryStatus: 'present',
+    painEpisodes: [makePainEpisode('pain-1', 'pelvic pain', {
+      whatProvokesPalliatesPain: { status: 'known', value: 'Worse with movement and eased by rest.' },
+      painQuality: { status: 'known', value: 'Aching.' },
+      painLocationRadiationWhere: { status: 'known', value: 'Central lower pelvis without radiation.' },
+      'painSeverity0-10': { status: 'known', value: 4 },
+      timePainOnset: { status: 'known', value: 'About two weeks ago.' },
+      constantIntermittentPain: { status: 'known', value: 'Intermittent.' },
+      durationPain: { status: 'known', value: 'About twenty minutes at a time.' }
+    })],
+    vitalSigns: {
+      currentPulse: 76, pulseIrregular: false, pulseQuality: 'normal',
+      bpSitting: { systolic: 118, diastolic: 74 }, bpOrthostaticSupine: null,
+      respiratoryRate: 16, axillaryTemp: null, oralTemp: 36.8,
+      analTemp: null, dermalTemp: null, auralTemp: null
+    },
+    physicalExamFindings: {
+      lungAuscultation: {
+        breathSounds: ['normal'], ralesDistribution: null, rhonchiSeverity: 'none',
+        effectOfCoughing: 'not_assessed', accessoryMuscleUse: false, postureTolerance: 'tolerates_supine'
+      },
+      skinLipsSclera: { skin: 'normal', lips: 'pink', sclera: 'white' }, skinBlanche: 1
+    },
+    history,
+    currentPregnancyStatus: 'not_pregnant', currentMenopausalStatus: 'not_menopausal',
+    patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [], patientContext
+  }
+  const parsed = CompletePatientScenarioProfileSchema.safeParse(profile)
+  if (!parsed.success) {
+    throw new Error(`Phase 2 verifier scenario fixture is invalid: ${JSON.stringify(parsed.error.issues)}`)
+  }
+  return parsed.data
+}
 
 async function getFreePort() {
   const server = createNetServer()
@@ -223,29 +294,7 @@ try {
 
   tenantId = `phase2-${randomBytes(6).toString('hex')}`
   subjectId = randomUUID()
-  const profile = {
-    fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average',
-    reasonForVisit: 'Pelvic pain', diagnosis: 'Endometriosis',
-    painHistoryStatus: 'present',
-    painEpisodes: [makePainEpisode('pain-1', 'pelvic pain')],
-    vitalSigns: {
-      currentPulse: 76, pulseIrregular: false, pulseQuality: 'normal',
-      bpSitting: { systolic: 118, diastolic: 74 }, bpOrthostaticSupine: null,
-      respiratoryRate: 16, axillaryTemp: null, oralTemp: 36.8,
-      analTemp: null, dermalTemp: null, auralTemp: null
-    },
-    physicalExamFindings: {
-      lungAuscultation: {
-        breathSounds: ['normal'], ralesDistribution: null, rhonchiSeverity: 'none',
-        effectOfCoughing: 'not_assessed', accessoryMuscleUse: false, postureTolerance: 'tolerates_supine'
-      },
-      skinLipsSclera: { skin: 'normal', lips: 'pink', sclera: 'white' }, skinBlanche: 1
-    },
-    history: [{ field: 'patientConcern', status: 'unknown', value: null }],
-    currentPregnancyStatus: 'unknown', currentMenopausalStatus: 'unknown',
-    patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [],
-    patientContext: TEST_PATIENT_CONTEXT
-  }
+  const profile = createVerificationScenarioProfile('A'.repeat(43), new Date())
   await testPool.query('INSERT INTO tenants (tenant_id) VALUES ($1)', [tenantId])
   await testPool.query(
     `INSERT INTO tenant_entitlements (tenant_id, sessions_enabled, responses_enabled)
@@ -523,14 +572,8 @@ try {
       const reservation = await reserveTokens?.(900, 8_192)
       const addonTokensUsed = await reservation?.settle(usage.responseId, usage.totalTokens) ?? false
       generatedScenarios.set(scenarioSeed, { conversationId, usage })
-      const sexualAbuseHistory = scenarioIncludesSexualAbuseHistory(scenarioSeed)
-        ? {
-            field: 'sexualAbuseHistory', status: 'known',
-            value: 'The fictional patient reports a prior history; current effects are not established.'
-          }
-        : { field: 'sexualAbuseHistory', status: 'negative', value: 'No history of sexual abuse.' }
       return {
-        profile: { ...profile, history: [...profile.history, sexualAbuseHistory] },
+        profile: createVerificationScenarioProfile(scenarioSeed, asOf),
         conversationId, provider: 'openai', responseId: usage.responseId,
         usage, addonTokensUsed, abandonedConversationIds: []
       }
@@ -553,7 +596,7 @@ try {
         provider: 'openai',
         output: {
           patientResponse: 'I am worried about what is causing the pain.',
-          proposedFacts: [{ field: 'patientConcern', value: 'I am worried about what is causing the pain.' }],
+          proposedFacts: [],
           historyCoverage: ['patientConcern'],
           disclosedHistoryFields: ['patientConcern'],
           painHistoryCoverage: [],
@@ -858,7 +901,9 @@ try {
   const live = await stateStore.read(sessionId)
   const turn = live?.acceptedTurns[0]
   if (!turn || live.acceptedTurns.length !== 1 || live.state.currentTurnSequence !== 1 ||
-      turn.learnerMessage !== learnerMessage || turn.disclosedHistoryFields[0] !== 'patientConcern') {
+      turn.learnerMessage !== learnerMessage || turn.disclosedHistoryFields[0] !== 'patientConcern' ||
+      turn.patientReportedFacts.length !== 0 ||
+      turn.disclosedFactIds[0] !== `seed:${patientProfileId}:patientConcern`) {
     throw new Error('Authenticated API turn did not update Redis state and disclose the asked patient fact exactly once')
   }
 
@@ -1342,9 +1387,10 @@ try {
   const recovered = await stateStore.read(sessionId)
   if (recovered?.state.status !== 'completed' || recovered.acceptedTurns[0]?.turnId !== turn.turnId ||
       recovered.terminalEvent?.outcome !== 'completed' || recovered.assessment?.assessmentId !== assessmentId ||
-      recovered.acceptedTurns[0]?.patientReportedFacts[0]?.factId !== turn.patientReportedFacts[0].factId ||
-      recovered.acceptedTurns[0]?.disclosedFactIds[0] !== turn.patientReportedFacts[0].factId ||
-      recovered.profile.history[0]?.field !== 'patientConcern' ||
+      recovered.acceptedTurns[0]?.patientReportedFacts.length !== 0 ||
+      recovered.acceptedTurns[0]?.disclosedFactIds[0] !== `seed:${patientProfileId}:patientConcern` ||
+      recovered.profile.history.find((entry) => entry.field === 'patientConcern')?.value !==
+        'I am worried about what is causing the pain.' ||
       recovered.profile.painEpisodes[0]?.patientDescription !== 'pelvic pain') {
     throw new Error('PostgreSQL history did not rebuild the missing Redis state')
   }
@@ -1461,7 +1507,17 @@ try {
     throw new Error('The signed-in browser did not create its opaque encounter through the real API')
   }
   const preflight = page.getByRole('dialog', { name: 'Before you begin' })
-  await preflight.waitFor({ state: 'visible' })
+  try {
+    await preflight.waitFor({ state: 'visible' })
+  } catch (error) {
+    const pageText = await page.locator('body').innerText().catch(() => '')
+    throw new Error(
+      `Authenticated browser setup did not reach preflight. URL=${page.url()} ` +
+      `API requests=${JSON.stringify(browserApiRequests)} API errors=${JSON.stringify(browserApiErrors)} ` +
+      `Page=${pageText.slice(0, 1600)}`,
+      { cause: error }
+    )
+  }
   await preflight.getByRole('radio', { name: /Transcript/ }).check()
   await preflight.getByRole('checkbox', { name: /use fictional details only/i }).check()
   await preflight.getByRole('button', { name: 'Continue with transcript' }).click()
@@ -1709,7 +1765,7 @@ try {
         providerUsage: usage,
         output: {
           patientResponse: 'I am worried about what is causing the pain.',
-          proposedFacts: [{ field: 'patientConcern', value: 'I am worried about what is causing the pain.' }],
+          proposedFacts: [],
           historyCoverage: ['patientConcern'], disclosedHistoryFields: ['patientConcern'],
           painHistoryCoverage: [], painDisclosures: [], proposedPainFacts: []
         }
