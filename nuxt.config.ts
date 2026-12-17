@@ -24,7 +24,7 @@ export default defineNuxtConfig({
   },
   runtimeConfig: {
     public: {
-      apiBase: process.env.NUXT_PUBLIC_API_BASE ?? 'http://127.0.0.1:4000',
+      apiBase: process.env.NUXT_PUBLIC_API_BASE ?? '',
       supabaseUrl: process.env.NUXT_PUBLIC_SUPABASE_URL ?? '',
       supabaseKey: process.env.NUXT_PUBLIC_SUPABASE_KEY ?? '',
       paymentPortalUrl: process.env.NUXT_PUBLIC_PAYMENT_PORTAL_URL ?? '',
@@ -85,6 +85,11 @@ export default defineNuxtConfig({
   },
   vite: {
     plugins: [migrateCssDevSourcemapPlugin],
+    server: {
+      proxy: {
+        '/api': process.env.NUXT_API_PROXY_TARGET ?? 'http://127.0.0.1:4000'
+      }
+    },
     resolve: {
       alias: [{ find: /^cookie$/, replacement: 'cookie-es' }]
     },

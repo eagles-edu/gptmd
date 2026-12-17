@@ -30,6 +30,7 @@ export function useGptmdAuth() {
   const config = useRuntimeConfig()
   const user = useSupabaseUser()
   const session = useSupabaseSession()
+  const appSessionExpiresAt = useState<number>('gptmd-app-session-expires-at', () => 0)
   const selectedTenantId = useState<string | null>('gptmd-selected-tenant', () => null)
   const memberships = useState<TenantMembership[]>('gptmd-tenant-memberships', () => [])
   const membershipLookupStatus = useState<'idle' | 'loading' | 'ready' | 'error'>(
@@ -37,10 +38,56 @@ export function useGptmdAuth() {
   )
   const isConfigured = computed(() => Boolean(config.public.supabaseUrl && config.public.supabaseKey))
 
+  function apiBase(): string {
+    return String(config.public.apiBase).replace(/\/$/, '')
+  }
+
+  function usesSameOriginApi(): boolean {
+    if (typeof window === 'undefined') return false
+    try {
+      return new URL(apiBase() || '/', window.location.origin).origin === window.location.origin
+    } catch {
+      return false
+    }
+  }
+
+  function readCsrfCookie(): string | null {
+    if (typeof document === 'undefined') return null
+    const cookieName = window.location.protocol === 'https:' ? '__Host-gptmd_csrf' : 'gptmd_csrf'
+    const cookie = document.cookie.split(';').map((part) => part.trim()).find((part) => part.startsWith(`${cookieName}=`))
+    const value = cookie?.slice(cookieName.length + 1) ?? ''
+    return /^[A-Za-z0-9_-]{43}$/.test(value) ? value : null
+  }
+
+  async function ensureAppSession(accessToken: string): Promise<string> {
+    const csrfToken = readCsrfCookie()
+    const supabaseExpiry = Number(session.value?.expires_at ?? 0) * 1_000
+    if (csrfToken && appSessionExpiresAt.value > Date.now() + 30_000 &&
+        (!supabaseExpiry || appSessionExpiresAt.value >= supabaseExpiry - 5_000)) {
+      return csrfToken
+    }
+
+    const result = await $fetch<unknown>(`${apiBase()}/api/auth/session`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+      credentials: 'include'
+    })
+    if (!result || typeof result !== 'object' || typeof (result as { expiresAt?: unknown }).expiresAt !== 'string') {
+      throw new Error('The authentication service returned an invalid application session.')
+    }
+    const expiresAt = Date.parse((result as { expiresAt: string }).expiresAt)
+    const nextCsrfToken = readCsrfCookie()
+    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now() || !nextCsrfToken) {
+      throw new Error('The authentication service did not establish a valid application session.')
+    }
+    appSessionExpiresAt.value = expiresAt
+    return nextCsrfToken
+  }
+
   async function loadTenantMemberships(): Promise<TenantMembership[]> {
     membershipLookupStatus.value = 'loading'
     try {
-      const result = await $fetch<unknown>(`${String(config.public.apiBase).replace(/\/$/, '')}/api/account/tenants`, {
+      const result = await $fetch<unknown>(`${apiBase()}/api/account/tenants`, {
         headers: await accessHeaders(false)
       })
       memberships.value = parseTenantMemberships(result)
@@ -59,7 +106,9 @@ export function useGptmdAuth() {
       throw new Error('Sign in to use your GPTpatient account.')
     }
 
-    const headers: Record<string, string> = { Authorization: `Bearer ${accessToken}` }
+    const headers: Record<string, string> = usesSameOriginApi()
+      ? { 'X-GPTMD-CSRF': await ensureAppSession(accessToken) }
+      : { Authorization: `Bearer ${accessToken}` }
     if (!requireTenant) return headers
 
     if (!selectedTenantId.value) {
@@ -93,7 +142,16 @@ export function useGptmdAuth() {
 
   async function signOut(): Promise<void> {
     const supabase = useSupabaseClient()
+    if (usesSameOriginApi() && session.value?.access_token) {
+      const headers = await accessHeaders(false)
+      await $fetch(`${apiBase()}/api/auth/session`, {
+        method: 'DELETE',
+        headers,
+        credentials: 'include'
+      })
+    }
     await supabase.auth.signOut()
+    appSessionExpiresAt.value = 0
     selectedTenantId.value = null
     memberships.value = []
     membershipLookupStatus.value = 'idle'

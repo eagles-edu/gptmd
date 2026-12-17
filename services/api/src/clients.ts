@@ -11,6 +11,7 @@ import type { SetupQueueLimits } from './bounded-setup-queue.ts'
 import { generatePatientScenario } from './patient-profile.js'
 import { generatePatientTurn } from './patient-turn.js'
 import { createPostgresSessionStore } from './session-store.ts'
+import { createPostgresAuthSessionStore } from './auth-sessions.ts'
 import { createPostgresTenantEntitlementAdminStore } from './tenant-entitlements.ts'
 import { createPostgresPatientVariantSettingsStore } from './patient-variant-settings.ts'
 import { createPostgresOrganizationAiTimeBudgetStore } from './organization-ai-time-budget.ts'
@@ -465,6 +466,8 @@ export function createServiceClients(
             { recordHandoffTiming: recordSessionCommitTiming }
           )
         : null,
+      authSessionStore: postgresPool ? createPostgresAuthSessionStore(postgresPool) : null,
+      authSessionCookieSecure: env.NODE_ENV === 'production',
       tenantEntitlementAdminStore: postgresPool
         ? createPostgresTenantEntitlementAdminStore(postgresPool)
         : null,

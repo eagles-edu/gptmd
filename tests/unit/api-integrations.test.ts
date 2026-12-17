@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApiApp, type ApiDependencies } from '../../services/api/src/app.js'
 import { createServiceClients, realtimeTranscriptionSessionConfig } from '../../services/api/src/clients.js'
 import type { AuthenticatedPrincipal } from '../../services/api/src/auth.ts'
+import { hashAuthSessionSecret, type AuthSessionStore, type StoredAuthSession } from '../../services/api/src/auth-sessions.ts'
 import { PATIENT_SCENARIO_PROMPT_VERSION, PATIENT_SCENARIO_SCHEMA_VERSION, type GeneratedPatientScenario, type PatientScenarioVersionPins } from '../../services/api/src/patient-profile.ts'
 import type { ProviderUsageSample } from '../../services/api/src/session-contracts.ts'
 import type { PatientScenarioSetupResult, SessionRecord, SessionStore } from '../../services/api/src/session-store.ts'
@@ -53,6 +54,25 @@ const sessionVersions: PatientScenarioVersionPins = {
   modelVersion: 'gpt-6-luna',
   schemaVersion: PATIENT_SCENARIO_SCHEMA_VERSION,
   policyVersion: 'patient-scenario-policy-v3'
+}
+
+function createAuthSessionStore(): AuthSessionStore {
+  const sessions = new Map<string, StoredAuthSession>()
+  return {
+    create: vi.fn(async (input) => {
+      if (input.previousSessionToken) sessions.delete(input.previousSessionToken)
+      sessions.set(input.sessionToken, {
+        subjectId: input.identity.subjectId,
+        ...(input.identity.tenantId ? { tenantId: input.identity.tenantId } : {}),
+        ...(input.identity.email ? { email: input.identity.email } : {}),
+        expiresAt: input.expiresAt,
+        csrfTokenHash: hashAuthSessionSecret(input.csrfToken)
+      })
+    }),
+    get: vi.fn(async (sessionToken) => sessions.get(sessionToken) ?? null),
+    revoke: vi.fn(async (sessionToken) => { sessions.delete(sessionToken) }),
+    check: vi.fn().mockResolvedValue(undefined)
+  }
 }
 
 function createSessionStore(overrides: Partial<SessionStore> = {}): SessionStore {
@@ -120,6 +140,7 @@ const createDependencies = (overrides: Partial<ApiDependencies> = {}): ApiDepend
   model: 'gpt-6-luna',
   jwt: { secret: jwtSecret, issuer: 'https://issuer.test', audience: 'gptmd-api' },
   sessionStore: createSessionStore(),
+  authSessionStore: createAuthSessionStore(),
   requestRateLimitStore: { increment: vi.fn().mockResolvedValue({ count: 1, ttlSeconds: 60 }) },
   ...overrides
 })
@@ -145,6 +166,85 @@ async function withApi(
 afterEach(() => vi.restoreAllMocks())
 
 describe('GPTMD API integrations', () => {
+  it('rotates opaque HttpOnly app sessions, requires CSRF on writes, and revokes logout cookies', async () => {
+    const authSessionStore = createAuthSessionStore()
+    await withApi(createDependencies({ authSessionStore }), async (baseUrl) => {
+      const issueSession = (cookie?: string) => fetch(`${baseUrl}/api/auth/session`, {
+        method: 'POST',
+        headers: {
+          ...authHeaders(),
+          ...(cookie ? { cookie } : {})
+        }
+      })
+      const firstIssue = await issueSession()
+      expect(firstIssue.status).toBe(201)
+      const firstCookies = firstIssue.headers.getSetCookie()
+      expect(firstCookies).toHaveLength(2)
+      expect(firstCookies[0]).toContain('HttpOnly')
+      expect(firstCookies[0]).toContain('SameSite=Lax')
+      expect(firstCookies[0]).not.toContain('Secure')
+      expect(firstCookies[1]).toContain('SameSite=Strict')
+      expect(firstCookies[1]).not.toContain('HttpOnly')
+
+      const sessionPair = firstCookies.find((cookie) => cookie.startsWith('gptmd_session='))?.split(';')[0]
+      const csrfPair = firstCookies.find((cookie) => cookie.startsWith('gptmd_csrf='))?.split(';')[0]
+      if (!sessionPair || !csrfPair) throw new Error('Auth session cookies were not returned')
+      const sessionCookie = sessionPair.split('=')[1] ?? ''
+      const csrfToken = csrfPair.split('=')[1] ?? ''
+      const cookie = `${sessionPair}; ${csrfPair}`
+
+      const memberships = await fetch(`${baseUrl}/api/account/tenants`, { headers: { cookie } })
+      expect(memberships.status).toBe(200)
+
+      const withoutCsrf = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json', 'idempotency-key': 'cookie-session-0001', 'x-gptmd-tenant-id': 'tenant-a' },
+        body: '{}'
+      })
+      expect(withoutCsrf.status).toBe(403)
+
+      const created = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: {
+          cookie,
+          'content-type': 'application/json',
+          'idempotency-key': 'cookie-session-0001',
+          'x-gptmd-tenant-id': 'tenant-a',
+          'x-gptmd-csrf': csrfToken
+        },
+        body: '{}'
+      })
+      expect(created.status).toBe(201)
+
+      const rotated = await issueSession(cookie)
+      expect(rotated.status).toBe(201)
+      const rotatedCookies = rotated.headers.getSetCookie()
+      const nextSessionPair = rotatedCookies.find((value) => value.startsWith('gptmd_session='))?.split(';')[0]
+      const nextCsrfPair = rotatedCookies.find((value) => value.startsWith('gptmd_csrf='))?.split(';')[0]
+      if (!nextSessionPair || !nextCsrfPair) throw new Error('Rotated auth session cookies were not returned')
+      const nextCookie = `${nextSessionPair}; ${nextCsrfPair}`
+      const oldCookieWithValidBearer = await fetch(`${baseUrl}/api/account/tenants`, {
+        headers: { ...authHeaders(), cookie }
+      })
+      expect(oldCookieWithValidBearer.status).toBe(401)
+
+      const nextCsrfToken = nextCsrfPair.split('=')[1] ?? ''
+      const signedOut = await fetch(`${baseUrl}/api/auth/session`, {
+        method: 'DELETE',
+        headers: { cookie: nextCookie, 'x-gptmd-csrf': nextCsrfToken }
+      })
+      expect(signedOut.status).toBe(204)
+      expect(signedOut.headers.getSetCookie().every((value) => value.includes('Max-Age=0'))).toBe(true)
+      expect(authSessionStore.revoke).toHaveBeenCalledWith(nextSessionPair.split('=')[1])
+
+      const revoked = await fetch(`${baseUrl}/api/account/tenants`, { headers: { cookie: nextCookie } })
+      expect(revoked.status).toBe(401)
+      expect(authSessionStore.create).toHaveBeenCalledWith(expect.objectContaining({
+        previousSessionToken: sessionCookie
+      }))
+    })
+  })
+
   it('requires owner consent and stores bounded learner audio segments idempotently', async () => {
     const sessionId = randomBytes(32).toString('base64url')
     const ownedSession = { sessionId, status: 'ready', createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-01T00:00:00.000Z', versions: sessionVersions } satisfies SessionRecord
@@ -1375,7 +1475,7 @@ describe('GPTMD API integrations', () => {
       expect(readiness).toEqual({
         status: 'not_ready',
         service: 'gptmd-api',
-        dependencies: { redis: 'unavailable', postgres: 'unavailable', openai: 'missing', auth: 'configured' }
+        dependencies: { redis: 'unavailable', postgres: 'unavailable', openai: 'missing', auth: 'configured', authSessions: 'ready' }
       })
       expect(JSON.stringify(readiness)).not.toContain('private')
     })
@@ -1389,10 +1489,11 @@ describe('GPTMD API integrations', () => {
       expect(await response.json()).toEqual({
         status: 'ready',
         service: 'gptmd-api',
-        dependencies: { redis: 'ready', postgres: 'ready', openai: 'configured', auth: 'configured' }
+        dependencies: { redis: 'ready', postgres: 'ready', openai: 'configured', auth: 'configured', authSessions: 'ready' }
       })
       expect(dependencies.redis?.ping).toHaveBeenCalledOnce()
       expect(dependencies.postgres?.query).toHaveBeenCalledOnce()
+      expect(dependencies.authSessionStore?.check).toHaveBeenCalledOnce()
     })
   })
 
@@ -1424,7 +1525,7 @@ describe('GPTMD API integrations', () => {
       const response = await fetch(`${baseUrl}/readyz`)
       const body = await response.json()
       expect(response.status).toBe(503)
-      expect(body.dependencies).toEqual({ redis: 'unavailable', postgres: 'ready', openai: 'configured', auth: 'configured' })
+      expect(body.dependencies).toEqual({ redis: 'unavailable', postgres: 'ready', openai: 'configured', auth: 'configured', authSessions: 'ready' })
       expect(JSON.stringify(body)).not.toContain('private')
       expect(dependencies.redis?.connect).toHaveBeenCalledOnce()
     })

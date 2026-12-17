@@ -134,7 +134,8 @@ services:
     command: ["npm", "run", "dev:web", "--", "--host", "0.0.0.0", "--port", "3000"]
     environment:
       NODE_ENV: development
-      NUXT_PUBLIC_API_BASE: http://127.0.0.1:${GPTMD_DEV_API_PORT:-4000}
+      NUXT_PUBLIC_API_BASE: ""
+      NUXT_API_PROXY_TARGET: http://api:4000
       NUXT_PUBLIC_SUPABASE_URL: ${NUXT_PUBLIC_SUPABASE_URL:-}
       NUXT_PUBLIC_SUPABASE_KEY: ${NUXT_PUBLIC_SUPABASE_KEY:-}
       NUXT_PUBLIC_PAYMENT_PORTAL_URL: ${NUXT_PUBLIC_PAYMENT_PORTAL_URL:-}
