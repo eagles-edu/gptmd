@@ -20,6 +20,24 @@ export interface GptmdServerSession {
   accessToken: string
 }
 
+export function safeInternalRedirect(value: unknown, fallback: string): string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 2_048 ||
+      !value.startsWith('/') || value.includes('\\') ||
+      [...value].some((character) => {
+        const code = character.charCodeAt(0)
+        return code < 0x20 || code === 0x7f
+      })) {
+    return fallback
+  }
+  try {
+    const destination = new URL(value, 'https://gptmd.invalid')
+    if (destination.origin !== 'https://gptmd.invalid') return fallback
+    return `${destination.pathname}${destination.search}${destination.hash}`
+  } catch {
+    return fallback
+  }
+}
+
 export async function getGptmdServerSession(supabase: SupabaseClient): Promise<GptmdServerSession | null> {
   const { data: userData, error: userError } = await supabase.auth.getUser()
   if (userError || !userData.user?.id) return null

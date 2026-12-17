@@ -1,6 +1,6 @@
 import { createError, deleteCookie, getCookie, getQuery, getRequestURL, sendRedirect } from 'h3'
 import { serverSupabaseClient } from '#supabase/server'
-import { getGptmdServerSession, syncGptmdApiSession } from '../utils/gptmd-auth.ts'
+import { getGptmdServerSession, safeInternalRedirect, syncGptmdApiSession } from '../utils/gptmd-auth.ts'
 
 export default defineEventHandler(async (event) => {
   const config = useRuntimeConfig(event)
@@ -24,7 +24,7 @@ export default defineEventHandler(async (event) => {
   const requestUrl = getRequestURL(event, { xForwardedProto: true })
   const secure = requestUrl.protocol === 'https:'
   const requestedPath = getCookie(event, 'gptmd_login_redirect')
-  const destination = requestedPath?.startsWith('/') && !requestedPath.startsWith('//') ? requestedPath : '/account'
+  const destination = safeInternalRedirect(requestedPath, '/account')
   deleteCookie(event, 'gptmd_login_redirect', { path: '/', secure, httpOnly: true, sameSite: 'lax' })
   return sendRedirect(event, destination, 303)
 })
