@@ -1,6 +1,6 @@
 // https://nuxt.com/docs/api/configuration/nuxt-config
 import { defineNuxtConfig } from 'nuxt/config'
-import { nuxtH3ReexportPlugin, removeLegacyEsbuildOptions } from './scripts/nuxt-build-compat'
+import { migrateCssDevSourcemapPlugin, nuxtH3ReexportPlugin, removeLegacyEsbuildOptions } from './scripts/nuxt-build-compat'
 
 const { NODE_ENV: nodeEnvironment } = process.env
 
@@ -84,6 +84,7 @@ export default defineNuxtConfig({
     }
   },
   vite: {
+    plugins: [migrateCssDevSourcemapPlugin],
     resolve: {
       alias: [{ find: /^cookie$/, replacement: 'cookie-es' }]
     },
@@ -93,6 +94,12 @@ export default defineNuxtConfig({
           pluginTimings: false
         },
         output: {
+          codeSplitting: {
+            groups: [
+              { name: 'vuetify', test: /node_modules\/(?:vuetify|@vuetify)\// },
+              { name: 'supabase', test: /node_modules\/@supabase\// }
+            ]
+          },
           minify: {
             compress: {
               dropConsole: true,

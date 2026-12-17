@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { nuxtH3ReexportPlugin, removeLegacyEsbuildOptions } from '../../scripts/nuxt-build-compat'
+import { migrateCssDevSourcemap, nuxtH3ReexportPlugin, removeLegacyEsbuildOptions } from '../../scripts/nuxt-build-compat'
 
 const nuxtH3Wrapper = `import { H3Error, H3Event, createError, deleteCookie } from "h3";
 export * from "h3";
@@ -15,6 +15,31 @@ describe('Nuxt build compatibility fixes', () => {
     removeLegacyEsbuildOptions(config)
 
     expect(config).toEqual({ define: { __test__: true } })
+  })
+
+  it('moves Nuxt CSS development sourcemaps to the Vite dev option', () => {
+    const config = {
+      css: { devSourcemap: true },
+      dev: { sourcemap: { js: false } }
+    }
+
+    migrateCssDevSourcemap(config)
+
+    expect(config).toEqual({
+      css: {},
+      dev: { sourcemap: { js: false, css: true } }
+    })
+  })
+
+  it('removes Nuxt’s disabled legacy CSS sourcemap without changing other dev options', () => {
+    const config = { css: { devSourcemap: false }, dev: { sourcemap: true } }
+
+    migrateCssDevSourcemap(config)
+
+    expect(config).toEqual({
+      css: {},
+      dev: { sourcemap: { js: true, css: false } }
+    })
   })
 
   it('removes only duplicate H3 named imports while preserving wildcard exports', () => {
