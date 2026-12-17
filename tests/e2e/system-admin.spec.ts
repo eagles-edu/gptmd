@@ -81,7 +81,9 @@ test('signed-in non-operator sees denial without platform controls', async ({ pa
   await page.goto('/')
   await authReady
   await expect(page.getByRole('button', { name: 'Checking workspace…' })).toHaveCount(0)
+  const adminAuthReady = page.waitForResponse((response) => response.url().endsWith('/auth/session'))
   await page.goto('/system-admin')
+  await adminAuthReady
   await page.getByRole('button', { name: 'Refresh system status' }).click()
   await expect.poll(() => overviewRequests).toBeGreaterThan(0)
   await expect(page.getByRole('alert')).toContainText('not authorized')
