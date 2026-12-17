@@ -3,6 +3,7 @@ import { defineNuxtConfig } from 'nuxt/config'
 import { migrateCssDevSourcemapPlugin, nuxtH3ReexportPlugin, removeLegacyEsbuildOptions } from './scripts/nuxt-build-compat'
 
 const { NODE_ENV: nodeEnvironment } = process.env
+const serverOwnedAuth = nodeEnvironment === 'production' || process.env.GPTMD_SERVER_OWNED_AUTH === 'true'
 
 export default defineNuxtConfig({
   compatibilityDate: '2026-09-29',
@@ -23,8 +24,11 @@ export default defineNuxtConfig({
     '/tutorial': { prerender: true }
   },
   runtimeConfig: {
+    apiInternalBase: process.env.NUXT_API_INTERNAL_BASE ?? process.env.NUXT_API_PROXY_TARGET ??
+      (nodeEnvironment === 'production' ? 'http://127.0.0.1:4100' : 'http://127.0.0.1:4000'),
     public: {
       apiBase: process.env.NUXT_PUBLIC_API_BASE ?? '',
+      serverOwnedAuth,
       supabaseUrl: process.env.NUXT_PUBLIC_SUPABASE_URL ?? '',
       supabaseKey: process.env.NUXT_PUBLIC_SUPABASE_KEY ?? '',
       paymentPortalUrl: process.env.NUXT_PUBLIC_PAYMENT_PORTAL_URL ?? '',
@@ -76,11 +80,12 @@ export default defineNuxtConfig({
     url: process.env.NUXT_PUBLIC_SUPABASE_URL || 'http://127.0.0.1:8000',
     key: process.env.NUXT_PUBLIC_SUPABASE_KEY || 'not-configured',
     redirect: false,
-    useSsrCookies: true,
+    useSsrCookies: !serverOwnedAuth,
     types: false,
     cookieOptions: {
       sameSite: 'lax',
-      secure: nodeEnvironment === 'production'
+      secure: serverOwnedAuth,
+      httpOnly: serverOwnedAuth
     }
   },
   vite: {

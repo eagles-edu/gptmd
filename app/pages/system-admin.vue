@@ -236,7 +236,7 @@ type SpeechUsage = { monthStart: string; charactersUsed: number; activeLearners:
 
 useHead({ title: 'GPTMD Systems' })
 const config = useRuntimeConfig()
-const { user, session, isConfigured, accessHeaders } = useGptmdAuth()
+const { user, isConfigured, accessHeaders } = useGptmdAuth()
 const overview = ref<Overview | null>(null)
 const logs = ref<SystemLog[]>([])
 const selectedLogService = ref<ServiceName>('api')
@@ -299,7 +299,7 @@ async function request<T>(path: string, init: { method?: 'GET' | 'POST' | 'PUT';
 }
 
 async function refresh(): Promise<void> {
-  if (!user.value || !session.value?.access_token || !isConfigured.value) return
+  if (!user.value || !isConfigured.value) return
   loading.value = true
   errorMessage.value = ''
   accessDenied.value = false
@@ -520,9 +520,9 @@ onMounted(() => {
 })
 onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
 watch(
-  [() => user.value?.id, () => session.value?.access_token],
-  ([subjectId, accessToken], [previousSubjectId, previousAccessToken]) => {
-    if (subjectId && accessToken && (subjectId !== previousSubjectId || accessToken !== previousAccessToken)) {
+  [() => user.value?.id],
+  ([subjectId], [previousSubjectId]) => {
+    if (subjectId && subjectId !== previousSubjectId) {
       void refresh()
     }
   }

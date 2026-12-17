@@ -152,15 +152,14 @@ test('learner can download an available session archive from Account', async ({ 
     await route.fulfill({
       status: 200,
       contentType: 'text/plain; charset=utf-8',
-      headers: { 'content-disposition': 'attachment; filename="gptmd-transcript-test.txt"' },
       body: 'GPTMD simulated encounter transcript\nLearner: hello\nPatient: hello\n'
     })
   })
   await page.context().addCookies([{
-    name: 'sb-localhost-auth-token', value: makeAuthCookie(), url: appOrigin, sameSite: 'Lax'
+    name: 'sb-localhost-auth-token', value: makeAuthCookie(), url: appOrigin, httpOnly: true, sameSite: 'Lax'
   }])
 
-  const identityResolved = page.waitForResponse((response) => response.url().includes('/auth/v1/user'))
+  const identityResolved = page.waitForResponse((response) => response.url().endsWith('/auth/session'))
   const membershipsResolved = page.waitForResponse((response) => response.url().includes('/api/account/tenants'))
   await page.goto('/')
   await Promise.all([identityResolved, membershipsResolved])
@@ -188,21 +187,12 @@ test('learner can download an available session archive from Account', async ({ 
   await page.getByRole('button', { name: 'Download archive' }).click()
   expect((await download).suggestedFilename()).toBe(`gptmd-session-${sessionId.slice(0, 8)}.txt`)
   await expect(page.getByRole('status').filter({ hasText: 'Session archive download started.' })).toBeVisible()
-  expect(downloadHeaders.authorization).toMatch(/^Bearer /)
+  expect(downloadHeaders.authorization).toBeUndefined()
+  expect(downloadHeaders['x-gptmd-csrf']).toMatch(/^[A-Za-z0-9_-]{43}$/)
   expect(downloadHeaders['x-gptmd-tenant-id']).toBe('tenant-one')
 })
 
 test('login navigates to Supabase to start Google OAuth', async ({ page }) => {
-  let authorizationUrl = ''
-  await page.route('**/auth/v1/authorize**', async (route) => {
-    authorizationUrl = route.request().url()
-    await route.fulfill({
-      status: 200,
-      contentType: 'text/html',
-      body: '<title>Supabase OAuth endpoint reached</title>'
-    })
-  })
-
   await page.goto('/login', { waitUntil: 'domcontentloaded' })
 
   await expect(page.getByRole('heading', { name: 'Sign in to continue' })).toBeVisible()
@@ -213,6 +203,7 @@ test('login navigates to Supabase to start Google OAuth', async ({ page }) => {
 
   await expect(page).toHaveURL(/\/auth\/v1\/authorize\?/)
   await expect(page).toHaveTitle('Supabase OAuth endpoint reached')
+  const authorizationUrl = page.url()
   expect(authorizationUrl).toContain('/auth/v1/authorize?')
   expect(new URL(authorizationUrl).searchParams.get('provider')).toBe('google')
   expect(new URL(authorizationUrl).searchParams.get('redirect_to')).toBe(`${appOrigin}/confirm`)
@@ -222,6 +213,7 @@ test('signed-in account workspace context carries through the home into Begin Vi
   const pageErrors: string[] = []
   const consoleErrors: string[] = []
   let sessionTenantId = ''
+  let accountRequestHeaders: Record<string, string> = {}
   page.on('pageerror', (error) => pageErrors.push(error.message))
   page.on('console', (message) => {
     if (message.type() === 'error') consoleErrors.push(message.text())
@@ -239,7 +231,9 @@ test('signed-in account workspace context carries through the home into Begin Vi
       created_at: '2026-01-01T00:00:00.000Z'
     })
   }))
-  await page.route('**/api/account/tenants', async (route) => route.fulfill({
+  await page.route('**/api/account/tenants', async (route) => {
+    accountRequestHeaders = route.request().headers()
+    await route.fulfill({
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify({ memberships: [
@@ -249,7 +243,8 @@ test('signed-in account workspace context carries through the home into Begin Vi
       { tenantId: 'tenant-three', role: 'learner', sessionsEnabled: true, responsesEnabled: false, audioTranscriptionAvailable: false },
       { tenantId: '550e8400-e29b-41d4-a716-446655440000', role: 'learner', sessionsEnabled: true, responsesEnabled: true, audioTranscriptionAvailable: false }
     ] })
-  }))
+    })
+  })
   await page.route('**/api/account/archives', async (route) => route.fulfill({
     status: 200,
     contentType: 'application/json',
@@ -357,14 +352,23 @@ test('signed-in account workspace context carries through the home into Begin Vi
     name: 'sb-localhost-auth-token',
     value: makeAuthCookie(),
     url: appOrigin,
+    httpOnly: true,
     sameSite: 'Lax'
   }])
 
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('/')
   await expect(page.getByRole('heading', { name: 'learner@example.test' })).toBeVisible()
+  const renderedHtml = await page.content()
+  expect(renderedHtml).not.toContain('home-test-refresh-token')
+  expect(await page.evaluate(() => document.cookie)).not.toContain('sb-localhost-auth-token')
+  const authCookies = await page.context().cookies(appOrigin)
+  expect(authCookies.find((cookie) => cookie.name === '__Host-gptmd_session')?.httpOnly).toBe(true)
+  expect(authCookies.find((cookie) => cookie.name === '__Host-gptmd_csrf')?.httpOnly).toBe(false)
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Account' }).click()
   await expect(page.getByText('Signed in as learner@example.test')).toBeVisible()
+  expect(accountRequestHeaders.authorization).toBeUndefined()
+  expect(accountRequestHeaders['x-gptmd-csrf']).toMatch(/^[A-Za-z0-9_-]{43}$/)
   const accountWorkspace = page.getByRole('combobox', { name: 'GPTpatient workspace' })
   await expect(accountWorkspace).toBeVisible()
   await expect(accountWorkspace.locator('option')).toHaveCount(5)

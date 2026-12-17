@@ -225,8 +225,7 @@ test('transient setup retry reuses the same owned session and idempotency key', 
   expect(lookupPaths).toHaveLength(1)
   const sessionLookup = lookupPaths[0] ?? ''
   const sessionLookupUrl = new URL(sessionLookup.slice(4))
-  expect(sessionLookupUrl.hostname).toBe('127.0.0.1')
-  expect(Number(sessionLookupUrl.port)).toBeGreaterThan(0)
+  expect(sessionLookupUrl.origin).toBe(preflightOrigin)
   expect(sessionLookupUrl.pathname).toBe(`/api/sessions/${sessionId}`)
   expect(setupAttemptCount).toBe(2)
   expect(setupKeys).toEqual([`scenario-setup-${sessionId}`, `scenario-setup-${sessionId}`])
