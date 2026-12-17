@@ -6,7 +6,11 @@ import type { AuthenticatedPrincipal } from '../../services/api/src/auth.ts'
 import type { LivePatientState, PatientStateStore, ReadyPatientState } from '../../services/api/src/patient-state-store.ts'
 import { createPostgresSessionStore } from '../../services/api/src/session-store.ts'
 import { derivePatientSetup } from '../../services/api/src/patient-setup.ts'
-import type { GeneratedPatientScenario, PatientScenarioVersionPins } from '../../services/api/src/patient-profile.ts'
+import {
+  PATIENT_SCENARIO_PROMPT_VERSION,
+  type GeneratedPatientScenario,
+  type PatientScenarioVersionPins
+} from '../../services/api/src/patient-profile.ts'
 import type { ProviderUsageSample } from '../../services/api/src/session-contracts.ts'
 import { TEST_PATIENT_PHYSICAL_EXAM_FINDINGS, TEST_PATIENT_VITAL_SIGNS } from '../fixtures/patient-vital-signs.ts'
 import { makePainEpisode } from '../fixtures/pain-episodes.ts'
@@ -132,6 +136,7 @@ describe('tenant membership roles', () => {
         if (sql.includes('FROM tenant_entitlements')) return { rows: [{
           enabled: true, monthly_quota: null, monthly_user_quota: null, max_active_sessions: null
         }], rowCount: 1 }
+        if (sql.includes('SELECT') && sql.includes('creation_idempotency_key_hash')) return { rows: [], rowCount: 0 }
         if (sql.includes('tenant_ai_time_budget_settings')) return { rows: [{ settings: {
           schemaVersion: 1, revision: 1, status: 'active',
           organizationPeriod: { months: 1, anchorDate: '2026-10-01' },
@@ -158,7 +163,7 @@ describe('tenant membership roles', () => {
     await expect(store.createSession(principal, {
       promptVersion: 'patient-scenario-prompt-v13', modelVersion: 'gpt-6-luna',
       schemaVersion: 8, policyVersion: 'patient-scenario-policy-v3'
-    })).resolves.toMatchObject({ status: 'initializing', aiBudgetGroupCode: 'gptnursing' })
+    }, 'session-create-key-lock-test-0001')).resolves.toMatchObject({ status: 'initializing', aiBudgetGroupCode: 'gptnursing' })
 
     const tenantLockIndex = queries.findIndex((sql) => sql.includes('FROM tenants') && sql.includes('FOR SHARE'))
     const entitlementLockIndex = queries.findIndex((sql) => sql.includes('FROM tenant_entitlements') && sql.includes('FOR UPDATE'))
@@ -191,7 +196,7 @@ describe('tenant membership roles', () => {
     await expect(store.createSession(principal, {
       promptVersion: 'patient-scenario-prompt-v13', modelVersion: 'gpt-6-luna',
       schemaVersion: 8, policyVersion: 'patient-scenario-policy-v3'
-    })).resolves.toBe('membership_missing')
+    }, 'session-create-key-missing-tenant-01')).resolves.toBe('membership_missing')
 
     expect(queries).toContain('ROLLBACK')
     expect(queries.some((sql) => sql.includes('FROM tenant_entitlements'))).toBe(false)
@@ -204,6 +209,7 @@ describe('tenant membership roles', () => {
     const client = {
       query: vi.fn(async (sql: string, values?: unknown[]) => {
         if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [], rowCount: 0 }
+        if (sql.includes('SELECT') && sql.includes('creation_idempotency_key_hash')) return { rows: [], rowCount: 0 }
         if (sql.includes('FROM tenant_entitlements')) return { rows: [{
           enabled: true, monthly_quota: null, monthly_user_quota: null, max_active_sessions: null
         }], rowCount: 1 }
@@ -222,12 +228,64 @@ describe('tenant membership roles', () => {
     await expect(store.createSession(principal, {
       promptVersion: 'patient-scenario-prompt-v13', modelVersion: 'gpt-6-luna',
       schemaVersion: 8, policyVersion: 'patient-scenario-policy-v3'
-    })).resolves.toMatchObject({ status: 'initializing' })
+    }, 'session-create-key-seed-test-0001')).resolves.toMatchObject({ status: 'initializing' })
 
     expect(insert).toHaveLength(1)
     expect(insert[0]?.sql).toContain('scenario_seed')
     expect(insert[0]?.values?.[2]).toMatch(/^[A-Za-z0-9_-]{43}$/)
     expect(client.release).toHaveBeenCalledOnce()
+  })
+
+  it('returns the original session for matching creation retries without reserving quota again', async () => {
+    const versions: PatientScenarioVersionPins = {
+      promptVersion: 'patient-scenario-prompt-v13', modelVersion: 'gpt-6-luna',
+      schemaVersion: 8, policyVersion: 'patient-scenario-policy-v3'
+    }
+    const queries: Array<{ sql: string; values: unknown[] | undefined }> = []
+    let savedRow: Record<string, unknown> | null = null
+    const client = {
+      query: vi.fn(async (sql: string, values?: unknown[]) => {
+        queries.push({ sql, values })
+        if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return { rows: [], rowCount: 0 }
+        if (sql.includes('FROM tenants')) return { rows: [{ tenant_id: principal.tenantId }], rowCount: 1 }
+        if (sql.includes('FROM tenant_entitlements')) return { rows: [{
+          enabled: true, monthly_quota: null, monthly_user_quota: null, max_active_sessions: null
+        }], rowCount: 1 }
+        if (sql.includes('SELECT') && sql.includes('creation_idempotency_key_hash')) return { rows: savedRow ? [savedRow] : [], rowCount: savedRow ? 1 : 0 }
+        if (sql.includes('tenant_ai_time_budget_settings')) return { rows: [], rowCount: 0 }
+        if (sql.includes('INSERT INTO tenant_monthly_usage') || sql.includes('INSERT INTO tenant_user_monthly_usage')) {
+          return { rows: [{ used: 1 }], rowCount: 1 }
+        }
+        if (sql.includes('INSERT INTO app_sessions')) {
+          savedRow = {
+            session_id: String(values?.[0]),
+            created_at: createdAt,
+            prompt_version: String(values?.[5]),
+            model_version: String(values?.[6]),
+            schema_version: Number(values?.[7]),
+            policy_version: String(values?.[8]),
+            ai_budget_group_code: values?.[9] ?? null,
+            creation_request_hash: String(values?.[13])
+          }
+          return { rows: [{ created_at: createdAt, updated_at: createdAt }], rowCount: 1 }
+        }
+        return { rows: [], rowCount: 0 }
+      }),
+      release: vi.fn()
+    } as unknown as PoolClient
+    const store = createPostgresSessionStore({ connect: vi.fn().mockResolvedValue(client) } as unknown as Pool)
+    const key = 'session-create-idempotency-0001'
+
+    const first = await store.createSession(principal, versions, key)
+    const retry = await store.createSession(principal, versions, key)
+    const changedGroup = await store.createSession(principal, versions, key, 'gptnursing')
+
+    expect(first).toMatchObject({ status: 'initializing' })
+    expect(retry).toEqual(first)
+    expect(changedGroup).toBe('idempotency_conflict')
+    expect(queries.filter(({ sql }) => sql.includes('INSERT INTO app_sessions'))).toHaveLength(1)
+    expect(queries.filter(({ sql }) => sql.includes('INSERT INTO tenant_monthly_usage'))).toHaveLength(1)
+    expect(queries.filter(({ sql }) => sql.includes('INSERT INTO tenant_user_monthly_usage'))).toHaveLength(1)
   })
 
   it('keeps saved draft AI budgets inert for session creation', async () => {
@@ -237,6 +295,7 @@ describe('tenant membership roles', () => {
       query: vi.fn(async (sql: string, values?: unknown[]) => {
         queries.push(sql)
         if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [], rowCount: 0 }
+        if (sql.includes('SELECT') && sql.includes('creation_idempotency_key_hash')) return { rows: [], rowCount: 0 }
         if (sql.includes('FROM tenant_entitlements')) return { rows: [{
           enabled: true, monthly_quota: null, monthly_user_quota: null, max_active_sessions: null
         }], rowCount: 1 }
@@ -265,11 +324,11 @@ describe('tenant membership roles', () => {
     await expect(store.createSession(principal, {
       promptVersion: 'patient-scenario-prompt-v13', modelVersion: 'gpt-6-luna',
       schemaVersion: 8, policyVersion: 'patient-scenario-policy-v3'
-    })).resolves.toMatchObject({ status: 'initializing', aiBudgetGroupCode: null })
+    }, 'session-create-key-draft-test-0001')).resolves.toMatchObject({ status: 'initializing', aiBudgetGroupCode: null })
 
     expect(queries.some((sql) => sql.includes('tenant_member_ai_group_assignments'))).toBe(false)
     expect(queries.some((sql) => sql.includes('tenant_member_ai_department_assignments'))).toBe(false)
-    expect(insert[0]?.values?.slice(-3)).toEqual([null, null, null])
+    expect(insert[0]?.values?.slice(9, 12)).toEqual([null, null, null])
   })
 
   it('requires a group choice for multiple assignments and pins the selected group and department', async () => {
@@ -277,6 +336,7 @@ describe('tenant membership roles', () => {
     const client = {
       query: vi.fn(async (sql: string, values?: unknown[]) => {
         if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [], rowCount: 0 }
+        if (sql.includes('SELECT') && sql.includes('creation_idempotency_key_hash')) return { rows: [], rowCount: 0 }
         if (sql.includes('FROM tenant_entitlements')) return { rows: [{
           enabled: true, monthly_quota: null, monthly_user_quota: null, max_active_sessions: null
         }], rowCount: 1 }
@@ -308,7 +368,8 @@ describe('tenant membership roles', () => {
       schemaVersion: 8 as const, policyVersion: 'patient-scenario-policy-v3'
     }
 
-    await expect(store.createSession(principal, versions)).resolves.toEqual({
+    const key = 'session-create-key-group-choice-01'
+    await expect(store.createSession(principal, versions, key)).resolves.toEqual({
       status: 'group_selection_required',
       availableGroups: [
         { code: 'gptnursing', name: 'Nursing' },
@@ -317,11 +378,11 @@ describe('tenant membership roles', () => {
     })
     expect(insert).toHaveLength(0)
 
-    const created = await store.createSession(principal, versions, 'gptreception')
+    const created = await store.createSession(principal, versions, key, 'gptreception')
     expect(created).toMatchObject({ status: 'initializing', aiBudgetGroupCode: 'gptreception' })
     expect(insert).toHaveLength(1)
     expect(insert[0]?.sql).toContain('ai_budget_group_code, ai_budget_department_code, ai_budget_department_assigned_at')
-    expect(insert[0]?.values?.slice(-3)).toEqual(['gptreception', 'obgyn', createdAt])
+    expect(insert[0]?.values?.slice(9, 12)).toEqual(['gptreception', 'obgyn', createdAt])
   })
 })
 
@@ -381,6 +442,42 @@ describe('strict patient scenario version', () => {
     expect(stateStore.restore).not.toHaveBeenCalled()
     expect(pool.query).toHaveBeenCalledOnce()
   })
+
+  it('rejects incompatible prompt and schema pins before restoring a stored patient scenario', async () => {
+    const pool = {
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM app_sessions s') && sql.includes('presentation_settings_json')) {
+          return { rows: [{
+            session_id: sessionId,
+            patient_profile_id: patientProfileId,
+            status: 'ready',
+            created_at: createdAt,
+            updated_at: createdAt,
+            prompt_version: PATIENT_SCENARIO_PROMPT_VERSION,
+            model_version: 'gpt-6-luna',
+            schema_version: 8,
+            policy_version: 'patient-scenario-policy-v3',
+            profile_digest: scenarioFingerprint,
+            profile_json: generated.profile,
+            presentation_settings_json: null,
+            presentation_settings_digest: null,
+            provider_conversation_id: generated.conversationId,
+            scenario_provider: 'openai'
+          }], rowCount: 1 }
+        }
+        return { rows: [], rowCount: 0 }
+      })
+    } as unknown as Pool
+    const stateStore = {
+      read: vi.fn().mockResolvedValue(null),
+      restore: vi.fn()
+    } as unknown as PatientStateStore
+    const store = createPostgresSessionStore(pool, stateStore)
+
+    await expect(store.ensureLiveState?.(principal, sessionId))
+      .rejects.toThrow('Stored patient scenario version pins are incompatible')
+    expect(stateStore.restore).not.toHaveBeenCalled()
+  })
 })
 
 describe('scoped quota reservations', () => {
@@ -389,6 +486,7 @@ describe('scoped quota reservations', () => {
     const client = {
       query: vi.fn(async (sql: string) => {
         statements.push(sql)
+        if (sql.includes('SELECT') && sql.includes('creation_idempotency_key_hash')) return { rows: [], rowCount: 0 }
         if (sql.includes('FROM tenant_entitlements')) {
           return { rows: [{ enabled: true, monthly_quota: 10, monthly_user_quota: 5, session_quota: 1 }], rowCount: 1 }
         }
@@ -415,6 +513,7 @@ describe('scoped quota reservations', () => {
     const client = {
       query: vi.fn(async (sql: string) => {
         statements.push(sql)
+        if (sql.includes('SELECT') && sql.includes('creation_idempotency_key_hash')) return { rows: [], rowCount: 0 }
         if (sql.includes('FROM tenant_entitlements')) {
           return { rows: [{ enabled: true, monthly_quota: null, monthly_user_quota: 0, max_active_sessions: null }], rowCount: 1 }
         }
@@ -430,7 +529,7 @@ describe('scoped quota reservations', () => {
     await expect(store.createSession(principal, {
       promptVersion: 'patient-scenario-prompt-v13', modelVersion: 'gpt-6-luna',
       schemaVersion: 8, policyVersion: 'patient-scenario-policy-v3'
-    })).resolves.toBe('quota_exceeded')
+    }, 'session-create-key-quota-test-0001')).resolves.toBe('quota_exceeded')
 
     expect(statements).toContain('ROLLBACK')
     expect(statements.some((sql) => sql.includes('INSERT INTO app_sessions'))).toBe(false)
@@ -1279,6 +1378,77 @@ describe('serialized assessment mutations', () => {
   })
 })
 
+describe('assessment draft idempotency', () => {
+  it('returns the saved revision on a matching retry and ignores a late stale write', async () => {
+    const fields = {
+      summary: 'Pelvic discomfort began yesterday.',
+      differential: '',
+      rationale: 'The patient reports a recent onset.',
+      plan: ''
+    }
+    const current = {
+      sessionId, patientProfileId, openedAt: createdAt.toISOString(),
+      profile: generated.profile, setupProjection: derivePatientSetup(generated.profile),
+      conversationId: generated.conversationId, profileDigest: scenarioFingerprint, schemaVersion: 8,
+      state: {
+        sessionId, scenarioId: patientProfileId, status: 'active', phase: 'assessment',
+        interactionMode: 'transcript', openedAt: createdAt.toISOString(),
+        updatedAt: createdAt.toISOString(), currentTurnSequence: 1, terminalEventId: null
+      },
+      acceptedTurns: [], assessment: null, terminalEvent: null
+    } as unknown as LivePatientState
+    const savedAt = new Date('2026-10-01T00:03:00.000Z')
+    let savedDraft: { revision: number; fields: typeof fields; updated_at: Date } | null = null
+    const writes: number[] = []
+    const pool = {
+      query: vi.fn(async (sql: string, values?: unknown[]) => {
+        if (sql.includes('SELECT s.status')) return { rows: [{ status: 'active' }], rowCount: 1 }
+        if (sql.includes('INSERT INTO app_assessment_drafts')) {
+          const revision = Number(values?.[3])
+          const requested = JSON.parse(String(values?.[4])) as typeof fields
+          if (!savedDraft || revision > savedDraft.revision) {
+            savedDraft = { revision, fields: requested, updated_at: savedAt }
+            writes.push(revision)
+            return { rows: [savedDraft], rowCount: 1 }
+          }
+          return { rows: [], rowCount: 0 }
+        }
+        if (sql.includes('FROM app_assessment_drafts')) {
+          return { rows: savedDraft ? [savedDraft] : [], rowCount: savedDraft ? 1 : 0 }
+        }
+        return { rows: [], rowCount: 0 }
+      })
+    } as unknown as Pool
+    const stateStore = {
+      read: vi.fn(async () => current),
+      acquireTurnLock: vi.fn(async () => true),
+      releaseTurnLock: vi.fn().mockRejectedValue(new Error('internal release detail'))
+    } as unknown as PatientStateStore
+    const store = createPostgresSessionStore(pool, stateStore)
+    store.ensureLiveState = vi.fn(async () => undefined)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+    try {
+      const first = await store.saveAssessmentDraft(principal, sessionId, 3, fields)
+      const retry = await store.saveAssessmentDraft(principal, sessionId, 3, fields)
+      const stale = await store.saveAssessmentDraft(principal, sessionId, 2, {
+        ...fields, plan: 'An outdated plan.'
+      })
+
+      expect(retry).toEqual(first)
+      expect(stale).toEqual(first)
+      expect(first).toMatchObject({ revision: 3, fields })
+      expect(writes).toEqual([3])
+      expect(stateStore.releaseTurnLock).toHaveBeenCalledTimes(3)
+      expect(warn.mock.calls.map(([entry]) => JSON.parse(String(entry)).operation))
+        .toEqual(['assessment_draft', 'assessment_draft', 'assessment_draft'])
+      expect(warn.mock.calls.every(([entry]) => !String(entry).includes('internal release detail'))).toBe(true)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+})
+
 describe('serialized session cancellation', () => {
   const current = {
     sessionId, patientProfileId, openedAt: createdAt.toISOString(),
@@ -1293,7 +1463,7 @@ describe('serialized session cancellation', () => {
     acceptedTurns: [], assessment: null, terminalEvent: null
   } as unknown as LivePatientState
 
-  it('commits one owner-scoped cancellation under the session lock and removes its draft', async () => {
+  it('commits one owner-scoped cancellation under the session lock for worker-side durable cleanup', async () => {
     const stateStore = {
       read: vi.fn(async () => current),
       acquireTurnLock: vi.fn(async () => true),
@@ -1309,9 +1479,8 @@ describe('serialized session cancellation', () => {
       sessionId, outcome: 'cancelled', reason: null, finalTurnSequence: 2
     })
     expect(terminal.occurredAt).toMatch(/^\d{4}-\d\d-\d\dT/)
-    expect(pool.query).toHaveBeenCalledWith(
-      expect.stringMatching(/DELETE FROM app_assessment_drafts/),
-      [sessionId, principal.tenantId, principal.subjectId]
+    expect(pool.query).not.toHaveBeenCalledWith(
+      expect.stringMatching(/DELETE FROM app_assessment_drafts/), expect.anything()
     )
     expect(stateStore.releaseTurnLock).toHaveBeenCalledOnce()
   })
@@ -1371,6 +1540,9 @@ describe('current owned encounter recovery', () => {
       created_at: createdAt,
       updated_at: createdAt,
       schema_version: 8,
+      prompt_version: 'patient-scenario-prompt-v16',
+      model_version: 'gpt-6-luna',
+      policy_version: 'patient-scenario-policy-v3',
       profile_digest: scenarioFingerprint,
       profile_json: generated.profile,
       presentation_settings_json: presentationSettings,
@@ -1542,6 +1714,80 @@ describe('assessment submission retries', () => {
     })
     expect(stateStore.acceptAssessment).not.toHaveBeenCalled()
     expect(stateStore.recordTerminal).toHaveBeenCalledOnce()
+  })
+})
+
+describe('local voice transcript idempotency', () => {
+  it('returns the saved utterance for a matching ID and conflicts when its content changes', async () => {
+    const persisted = new Map<string, Record<string, unknown>>()
+    const liveState: LivePatientState = {
+      sessionId, patientProfileId, openedAt: createdAt.toISOString(),
+      profile: generated.profile,
+      setupProjection: {
+        fullName: generated.profile.fullName, dateOfBirth: generated.profile.dateOfBirth,
+        bodyType: generated.profile.bodyType, reasonForVisit: generated.profile.reasonForVisit,
+        diagnosis: generated.profile.diagnosis
+      },
+      conversationId: generated.conversationId, provider: 'openai', profileDigest: scenarioFingerprint,
+      schemaVersion: 8, acceptedTurns: [], assessment: null, terminalEvent: null,
+      state: {
+        sessionId, scenarioId: patientProfileId, phase: 'history', status: 'active',
+        interactionMode: 'audio', currentTurnSequence: 2, terminalEventId: null,
+        openedAt: createdAt.toISOString(), updatedAt: '2026-12-15T00:00:00.000Z'
+      }
+    }
+    const patientStateStore = {
+      acquireTurnLock: vi.fn(async () => true),
+      releaseTurnLock: vi.fn(async () => undefined),
+      read: vi.fn(async () => liveState)
+    } as unknown as PatientStateStore
+    const pool = {
+      query: vi.fn(async (sql: string, values?: unknown[]) => {
+        if (sql.includes('FROM session_identity_binding')) {
+          return { rows: [{
+            session_id: sessionId, tenant_id: principal.tenantId, subject_id: principal.subjectId,
+            patient_profile_id: patientProfileId, provider_conversation_id: generated.conversationId,
+            scenario_provider: 'openai', scenario_fingerprint: scenarioFingerprint, schema_version: 8
+          }], rowCount: 1 }
+        }
+        if (sql.includes('SELECT s.status FROM app_sessions')) {
+          return { rows: [{ status: 'active' }], rowCount: 1 }
+        }
+        if (sql.includes('INSERT INTO session_local_utterances')) {
+          const row = {
+            utterance_id: values?.[3], ordinal: 1, sequence: values?.[4],
+            kind: values?.[5], speaker: values?.[6], phase: values?.[7],
+            modality: values?.[8], content: values?.[9], occurred_at: new Date(String(values?.[10]))
+          }
+          persisted.set(String(row.utterance_id), row)
+          return { rows: [row], rowCount: 1 }
+        }
+        if (sql.includes('FROM session_local_utterances') && sql.includes('WHERE session_id')) {
+          const row = persisted.get(String(values?.[3]))
+          return { rows: row ? [row] : [], rowCount: row ? 1 : 0 }
+        }
+        return { rows: [], rowCount: 0 }
+      })
+    } as unknown as Pool
+    const store = createPostgresSessionStore(pool, patientStateStore)
+    const input = {
+      utteranceId: 'repair-utterance-0001', kind: 'repair' as const,
+      speaker: 'learner' as const, content: 'Could you repeat that?'
+    }
+
+    await expect(store.recordLocalUtterance(principal, sessionId, input)).resolves.toMatchObject({
+      utteranceId: input.utteranceId, ordinal: 1, sequence: 2,
+      kind: 'repair', speaker: 'learner', content: input.content
+    })
+    await expect(store.recordLocalUtterance(principal, sessionId, input)).resolves.toMatchObject({
+      utteranceId: input.utteranceId, ordinal: 1, sequence: 2, content: input.content
+    })
+    await expect(store.recordLocalUtterance(principal, sessionId, { ...input, content: 'Different words.' }))
+      .resolves.toBe('phase_conflict')
+
+    expect([...pool.query.mock.calls].filter(([sql]) => String(sql).includes('INSERT INTO session_local_utterances'))).toHaveLength(1)
+    expect(patientStateStore.acquireTurnLock).toHaveBeenCalledOnce()
+    expect(patientStateStore.releaseTurnLock).toHaveBeenCalledOnce()
   })
 })
 

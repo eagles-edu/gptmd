@@ -4,14 +4,24 @@ import {
   generatePatientTurn,
   matchHistoryCueFields,
   matchPainCueFields,
+  PATIENT_TURN_POLICY_VERSION,
+  PATIENT_TURN_PROMPT_V14_VERSION,
+  PATIENT_TURN_PROMPT_V15_VERSION,
+  PATIENT_TURN_PROMPT_V16_VERSION,
+  PATIENT_TURN_PROMPT_V17_VERSION,
+  PATIENT_TURN_PROMPT_V18_VERSION,
+  PATIENT_TURN_PROMPT_VERSION,
+  hasCompletePatientCanonPrompt,
+  patientTurnInstructionsForVersion,
   PatientTurnModelOutputSchema,
   validatePatientTurnOutput,
   type PatientTurnGenerationContext
 } from '../../services/api/src/patient-turn.ts'
-import { PAIN_EPISODE_FIELDS, PatientScenarioProfileSchema, type PatientScenarioProfile } from '../../services/api/src/patient-profile.ts'
+import { CompletePatientScenarioProfileSchema, PAIN_EPISODE_FIELDS, PATIENT_HISTORY_FIELDS, PatientScenarioProfileSchema, type PatientScenarioProfile } from '../../services/api/src/patient-profile.ts'
 import { createMockResponsesStream } from './helpers/openai-response-stream.ts'
 import { TEST_PATIENT_PHYSICAL_EXAM_FINDINGS, TEST_PATIENT_VITAL_SIGNS } from '../fixtures/patient-vital-signs.ts'
 import { makePainEpisode } from '../fixtures/pain-episodes.ts'
+import { TEST_PATIENT_CONTEXT } from '../fixtures/patient-context.ts'
 
 const profile: PatientScenarioProfile = {
   fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average',
@@ -25,17 +35,35 @@ const profile: PatientScenarioProfile = {
   physicalExamFindings: TEST_PATIENT_PHYSICAL_EXAM_FINDINGS,
   currentPregnancyStatus: 'unknown', currentMenopausalStatus: 'unknown',
   patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [],
-  persona: {
-    mood: 'concerned', maturity: 'adult', verbosity: 'moderate',
-    educationLevel: 'college', willingnessToDisclose: 'gradual'
-  }
+  patientContext: {
+    ...TEST_PATIENT_CONTEXT,
+    currentHealth: {
+      state: 'known', detail: 'Current pelvic pain has interrupted sleep and left the patient tired today.',
+      basis: 'established_scenario_fact', interviewRelevance: 'Use a measured pace and check comfort without implying reduced capacity.'
+    },
+    moodAffect: {
+      state: 'known', detail: 'Patient says the pelvic pain has made her worried about missing work.',
+      basis: 'patient_reported', interviewRelevance: 'Use a calm pace and clarify functional impact without assuming a psychiatric condition.'
+    },
+    disclosureContext: {
+      ...TEST_PATIENT_CONTEXT.disclosureContext,
+      privacy: {
+        state: 'known', detail: 'A support person is present; the patient asks to speak alone about reproductive history.',
+        basis: 'patient_reported', interviewRelevance: 'Offer private conversation before sensitive questions.'
+      }
+    },
+    culturalReligiousLanguage: {
+      state: 'known', detail: 'The patient says their family calls menstruation “my cycle” and prefers this phrase.',
+      basis: 'patient_reported', interviewRelevance: 'Use the patient’s stated wording for this topic; do not generalize it.'
+    }
+  },
 }
 
 const context: PatientTurnGenerationContext = {
   scenarioId: 'scenario-1', profile, conversationId: 'conv_private',
   versions: {
-    promptVersion: 'patient-turn-prompt-v10', modelVersion: 'gpt-6-luna',
-    schemaVersion: 4, policyVersion: 'patient-turn-policy-v10', rubricVersion: null
+    promptVersion: PATIENT_TURN_PROMPT_VERSION, modelVersion: 'gpt-6-luna',
+    schemaVersion: 4, policyVersion: PATIENT_TURN_POLICY_VERSION, rubricVersion: null
   },
   acceptedTurns: [], phase: 'history', learnerMessage: 'Do you have pain?'
 }
@@ -49,6 +77,37 @@ function makeClient(responses: object): OpenAI {
 }
 
 describe('patient turn generation and validation', () => {
+  it('keeps v18 pinned and adds a turn-taking content boundary in v19', () => {
+    const v14 = patientTurnInstructionsForVersion(PATIENT_TURN_PROMPT_V14_VERSION)
+    const v15 = patientTurnInstructionsForVersion(PATIENT_TURN_PROMPT_V15_VERSION)
+    const v16 = patientTurnInstructionsForVersion(PATIENT_TURN_PROMPT_V16_VERSION)
+    const v17 = patientTurnInstructionsForVersion(PATIENT_TURN_PROMPT_V17_VERSION)
+    const v18 = patientTurnInstructionsForVersion(PATIENT_TURN_PROMPT_V18_VERSION)
+    const v19 = patientTurnInstructionsForVersion(PATIENT_TURN_PROMPT_VERSION)
+
+    expect(v14).not.toContain('Answer a direct question about currentHealth or traumaAfterEffects')
+    expect(v15).toContain('Answer a direct question about currentHealth or traumaAfterEffects')
+    expect(v15).toContain('In this project, codependency means suffering or dysfunction resulting from focusing on others’ needs and behaviors')
+    expect(v15).not.toContain('codependency is a pathological psychosocial pattern')
+    expect(v16).toContain('Answer a direct question about currentHealth or traumaAfterEffects')
+    expect(v16).toContain('codependency is a pathological psychosocial pattern')
+    expect(v16).toContain('establishes both a focus on others’ needs or behaviors and resulting suffering or functional dysfunction')
+    expect(v16).not.toContain('In this project, codependency means suffering or dysfunction')
+    expect(v16).not.toContain('When patientContext.socialInteraction is known')
+    expect(v17).toContain('When patientContext.socialInteraction is known')
+    expect(v17).toContain('Keep it distinct from communicationStyle answer length, directness, candor, and disclosure boundaries')
+    expect(v17).toContain('Do not infer it from verbosity or demographic labels')
+    expect(v17).not.toContain('compose a coherent fictional patient answer from the totality')
+    expect(v18).toContain('compose a coherent fictional patient answer from the totality of the established canon')
+    expect(v18).toContain('The learner must elicit information')
+    expect(v18).not.toContain('A social-interaction preference changes how the patient engages')
+    expect(v19).toContain('A social-interaction preference changes how the patient engages, not which history topic the learner asked about')
+    expect(v19).toContain('Do not volunteer the chief concern or another history field unless the latest learner message directly matches that field')
+    expect(hasCompletePatientCanonPrompt(PATIENT_TURN_PROMPT_V18_VERSION)).toBe(true)
+    expect(hasCompletePatientCanonPrompt(PATIENT_TURN_PROMPT_VERSION)).toBe(true)
+    expect(hasCompletePatientCanonPrompt(PATIENT_TURN_PROMPT_V17_VERSION)).toBe(false)
+  })
+
   it('omits diagnosis from the turn projection and uses the session Conversation', async () => {
     const { streamFactory, inputTokenCount } = createMockResponsesStream({
       id: 'resp-turn', status: 'completed',
@@ -64,8 +123,18 @@ describe('patient turn generation and validation', () => {
     const timings: Array<{ stage: string; elapsedMs: number }> = []
     const reservation = { settle: vi.fn().mockResolvedValue(undefined), hold: vi.fn().mockResolvedValue(undefined) }
     const reserveProviderTokens = vi.fn().mockResolvedValue(reservation)
+    const socialInteraction = {
+      state: 'known',
+      detail: 'The patient reports preferring an invitation and a short pause before contributing in unfamiliar conversations.',
+      basis: 'patient_reported',
+      interviewRelevance: 'Invite the patient to begin and allow a pause; this does not establish sensitive-history readiness.'
+    } as const
+    const contextWithSocialInteraction: PatientTurnGenerationContext = {
+      ...context,
+      profile: { ...profile, patientContext: { ...profile.patientContext, socialInteraction } }
+    }
 
-    const result = await generatePatientTurn(client, 'gpt-6-luna', context,
+    const result = await generatePatientTurn(client, 'gpt-6-luna', contextWithSocialInteraction,
       (stage, elapsedMs) => timings.push({ stage, elapsedMs }),
       reserveProviderTokens)
 
@@ -99,12 +168,34 @@ describe('patient turn generation and validation', () => {
     expect(request).toHaveProperty('conversation', 'conv_private')
     expect(request).not.toHaveProperty('previous_response_id')
     expect(request?.input?.[0]?.content).toContain('patient-centered')
+    expect(request?.input?.[0]?.content).toContain('Do not infer an individual trait from age, identity, body type, education, relationship status')
+    expect(request?.input?.[0]?.content).toContain('Education is not a proxy for IQ, common sense, or health literacy')
+    expect(request?.input?.[0]?.content).toContain('In this project, codependency is a pathological psychosocial pattern, not a demographic or diagnostic label')
+    expect(request?.input?.[0]?.content).toContain('establishes both a focus on others’ needs or behaviors and resulting suffering or functional dysfunction')
+    expect(request?.input?.[0]?.content).toContain('Caregiving or relationship context alone is not evidence')
+    expect(request?.input?.[0]?.content).toContain('Maintain universal awareness of the possibility of trauma in every encounter')
+    expect(request?.input?.[0]?.content).toContain('A patient with a disclosed history may or may not report current effects and may still provide a pertinent history')
+    expect(request?.input?.[0]?.content).toContain('never let trauma awareness become pressure to disclose or retell')
+    expect(request?.input?.[0]?.content).toContain('Use disclosureContext separately')
+    expect(request?.input?.[0]?.content).toContain('check whether any known patientContext detail has interviewRelevance that applies to this exact learner message')
+    expect(request?.input?.[0]?.content).toContain('When currentHealth is available and known, reflect only its scenario-supported effect on this interview')
+    expect(request?.input?.[0]?.content).toContain('Keep traumaAfterEffects separate from sexualAbuseHistory and disclosureContext')
+    expect(request?.input?.[0]?.content).toContain('Answer a direct question about currentHealth or traumaAfterEffects from that patientContext record without converting the answer into a separate clinical-history fact')
+    expect(request?.input?.[0]?.content).toContain('Leave historyCoverage, disclosedHistoryFields, and proposedFacts empty for a context-only question')
+    expect(request?.input?.[0]?.content).toContain('make its scenario-supported tendencies visible in this answer’s length and elaboration')
+    expect(request?.input?.[0]?.content).toContain('let the scenario-supported answer length/verbosity, directness/candor, personal elaboration, and characteristic wording or vernacular shape the patient voice')
+    expect(request?.input?.[0]?.content).toContain('Treat these as descriptive tendencies, not fixed openness scores or a quota')
+    expect(request?.input?.[0]?.content).toContain('Do not treat verbosity, candor, or informal language as permission or readiness to disclose')
+    expect(request?.input?.[0]?.content).toContain('When patientContext.socialInteraction is known, use only its scenario-supported preference for social engagement')
     expect(request?.input?.[0]?.content).toContain('Do not pressure the patient to answer a sensitive question')
     expect(request?.input?.[0]?.content).toContain('explain its relevance')
     expect(request?.input?.[0]?.content).toContain('answer now, partly, or later')
     expect(request?.input?.[0]?.content).toContain('Direct answers are the default')
     expect(request?.input?.[0]?.content).toContain('a refusal is an occasional, topic-specific response')
     expect(request?.input?.[0]?.content).toContain('invite the patient to revisit the question')
+    expect(request?.input?.[0]?.content).toContain('compose a coherent fictional patient answer from the totality of the established canon')
+    expect(JSON.stringify(request.input)).toContain('patientKnownHistory')
+    expect(JSON.stringify(request.input)).toContain('Ibuprofen')
     expect(request?.input?.[0]?.content).toContain('When a directly matched scenario history field is marked unknown')
     expect(request?.input?.[0]?.content).toContain('An earlier catchall answer does not close the field')
     expect(request?.input?.[0]?.content).toContain('Conversation repair is mutual and follows a volley')
@@ -124,6 +215,22 @@ describe('patient turn generation and validation', () => {
       relevantPainEpisodes: [{ painEpisodeId: 'pain-1', patientDescription: 'this pelvic pain' }]
     })
     expect(userInput.patientScenario).not.toHaveProperty('supportedTestResults')
+    expect(userInput.patientScenario.patientContext).toMatchObject({
+      currentHealth: { state: 'known', basis: 'established_scenario_fact' },
+      traumaAfterEffects: { state: 'unknown', basis: null },
+      moodAffect: { state: 'known', basis: 'patient_reported' },
+      culturalReligiousLanguage: {
+        state: 'known', detail: 'The patient says their family calls menstruation “my cycle” and prefers this phrase.',
+        basis: 'patient_reported'
+      },
+      socialInteraction,
+      disclosureContext: { privacy: { state: 'known', basis: 'patient_reported' } }
+    })
+    expect(userInput.versions).toMatchObject({
+      promptVersion: PATIENT_TURN_PROMPT_VERSION,
+      policyVersion: PATIENT_TURN_POLICY_VERSION
+    })
+    expect(userInput.patientScenario).not.toHaveProperty('persona')
     expect(userInput).toMatchObject({
       matchedPainFieldResponseGuidance: {
         anyPain: {
@@ -135,6 +242,70 @@ describe('patient turn generation and validation', () => {
     expect(userInput.matchedFieldResponseGuidance).not.toHaveProperty('painQuality')
     expect(userInput).not.toHaveProperty('acceptedEncounter')
     expect(userInput).toMatchObject({ phase: 'history', latestLearnerMessage: context.learnerMessage })
+  })
+
+  it('projects every new-schema history and whole-person detail for coherent unmatched answers', async () => {
+    const completeRecord = (detail: string) => ({
+      state: 'known' as const, detail, basis: 'established_scenario_fact' as const,
+      interviewRelevance: 'Keep as individual patient canon; use only when relevant.'
+    })
+    const completeContextRecord = (value: unknown, path = 'patientContext'): unknown => {
+      if (Array.isArray(value)) return value.map((item, index) => completeContextRecord(item, `${path}.${index}`))
+      if (value && typeof value === 'object') {
+        const record = value as Record<string, unknown>
+        if (record.state === 'unknown') return completeRecord(`${path}: this patient's individually authored ordinary circumstance.`)
+        return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, completeContextRecord(item, `${path}.${key}`)]))
+      }
+      return value
+    }
+    const completeProfile = CompletePatientScenarioProfileSchema.parse({
+      ...profile,
+      diagnosis: null,
+      painHistoryStatus: 'absent',
+      painEpisodes: [],
+      history: PATIENT_HISTORY_FIELDS.map((field) => ({
+        field, status: 'known', value: `Patient-specific complete canon for ${field}.`
+      })),
+      currentPregnancyStatus: 'not_pregnant',
+      currentMenopausalStatus: 'not_menopausal',
+      patientContext: completeContextRecord({
+        ...TEST_PATIENT_CONTEXT,
+        socialResources: {
+          state: 'known', detail: 'The patient enjoys quiet walks near the river on weekends.',
+          basis: 'established_scenario_fact', interviewRelevance: 'Use only if leisure or daily routine is asked about.'
+        },
+        identityAndSelfDescription: {
+          state: 'known', detail: 'The patient identifies as a woman and uses she/her pronouns.',
+          basis: 'established_scenario_fact', interviewRelevance: 'Use the stated pronouns; do not infer beliefs or behavior.'
+        },
+        demeanor: {
+          state: 'known', detail: 'The patient usually begins conversations quietly and becomes more animated when discussing interests.',
+          basis: 'established_scenario_fact', interviewRelevance: 'This baseline manner is separate from current mood and sensitive disclosure.'
+        },
+        functionalImpact: {
+          state: 'known', detail: 'The current pain has interrupted sleep once this week but has not limited work or self-care.',
+          basis: 'established_scenario_fact', interviewRelevance: 'Ask about function without turning impact into a diagnosis.'
+        }
+      })
+    })
+    const { streamFactory, inputTokenCount } = createMockResponsesStream({
+      id: 'resp-unmatched', status: 'completed',
+      usage: { input_tokens: 40, input_tokens_details: { cached_tokens: 0 }, output_tokens: 12, total_tokens: 52 },
+      output_parsed: { patientResponse: 'I usually take quiet walks near the river on weekends.', proposedFacts: [], historyCoverage: [], disclosedHistoryFields: [] }
+    })
+    const client = makeClient({ inputTokens: { count: inputTokenCount }, stream: streamFactory })
+    await generatePatientTurn(client, 'gpt-6-luna', {
+      ...context,
+      profile: completeProfile,
+      learnerMessage: 'What do you usually enjoy doing on a weekend?'
+    })
+    const request = streamFactory.mock.calls[0]?.[0]
+    const projectedInput = JSON.stringify(request?.input)
+    for (const field of PATIENT_HISTORY_FIELDS) expect(projectedInput).toContain(field)
+    expect(projectedInput).toContain('identityAndSelfDescription')
+    expect(projectedInput).toContain('demeanor')
+    expect(projectedInput).toContain('functionalImpact')
+    expect(request?.input?.[0]?.content).toContain('If a learner asks a question with no direct profile-field match')
   })
 
   it('rejects model-created exam actions, findings, and test results', () => {
@@ -181,6 +352,26 @@ describe('patient turn generation and validation', () => {
     expect(userInput.patientScenario.relevantHistory).toEqual([])
   })
 
+  it('keeps the earlier v14 prompt for sessions pinned before the context-history boundary update', async () => {
+    const { streamFactory, inputTokenCount } = createMockResponsesStream({
+      id: 'resp-pinned-v14', status: 'completed',
+      output_parsed: {
+        patientResponse: 'I can continue.', proposedFacts: [], historyCoverage: [], disclosedHistoryFields: []
+      }
+    })
+    const client = makeClient({ inputTokens: { count: inputTokenCount }, stream: streamFactory })
+    await generatePatientTurn(client, 'gpt-6-luna', {
+      ...context,
+      versions: { ...context.versions, promptVersion: PATIENT_TURN_PROMPT_V14_VERSION },
+      learnerMessage: 'Would you like a brief pause, or should we continue?'
+    })
+
+    const request = streamFactory.mock.calls[0]?.[0] as { input?: Array<{ content?: unknown }> }
+    const instructions = String(request.input?.[0]?.content)
+    expect(instructions).toContain('Keep traumaAfterEffects separate from sexualAbuseHistory and disclosureContext')
+    expect(instructions).not.toContain('Answer a direct question about currentHealth or traumaAfterEffects')
+  })
+
   it('routes onset and associated-negative questions to their own hidden fields', () => {
     expect(matchPainCueFields('When did the pain begin?')).toEqual(['timePainOnset'])
     expect(matchPainCueFields('Do you have pain?')).toEqual(['anyPain'])
@@ -199,6 +390,11 @@ describe('patient turn generation and validation', () => {
       .toEqual(['miscellaneousDetailsNos'])
     expect(matchHistoryCueFields('Does the pain come and go?')).toEqual([])
     expect(matchPainCueFields('Does the pain come and go?')).toEqual(['constantIntermittentPain'])
+  })
+
+  it('does not map patient-context-only questions to unrelated history fields', () => {
+    expect(matchHistoryCueFields('Do you have any current after-effects from that experience?')).toEqual([])
+    expect(matchHistoryCueFields('Would you like a brief pause, or should we continue?')).toEqual([])
   })
 
   it.each([

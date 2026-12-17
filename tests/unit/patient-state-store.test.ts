@@ -228,7 +228,7 @@ describe('Redis patient state store', () => {
       phase: 'history', learnerModality: 'typed',
       versions: {
         promptVersion: 'patient-turn-prompt-v10', modelVersion: 'gpt-6-luna',
-        schemaVersion: 4, policyVersion: 'patient-turn-policy-v10', rubricVersion: null
+        schemaVersion: 4, policyVersion: 'patient-turn-policy-v11', rubricVersion: null
       },
       learnerMessage: 'What brings you in?', patientResponse: 'I have pelvic pain.',
       patientReportedFacts: [], historyCoverage: [], disclosedHistoryFields: [],

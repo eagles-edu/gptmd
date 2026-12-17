@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   classifyVoiceRepair,
+  countPatientReplyRepeats,
   isAssessmentTransitionCue,
   MicrophoneSilenceCommitter,
+  MAX_PATIENT_REPLY_REPEAT_REQUESTS,
   MICROPHONE_SPEECH_RMS_THRESHOLD,
   MICROPHONE_TURN_SILENCE_MS,
+  PatientReplyRepeatCounter,
   shouldSpeakPatientReply,
   VoiceTurnBuffer,
   VOICE_TURN_SILENCE_MS
@@ -78,9 +81,48 @@ describe('MicrophoneSilenceCommitter', () => {
   })
 })
 
+describe('PatientReplyRepeatCounter', () => {
+  it('allows four repeats for one reply and resets for the next reply', () => {
+    const counter = new PatientReplyRepeatCounter()
+
+    expect(MAX_PATIENT_REPLY_REPEAT_REQUESTS).toBe(4)
+    for (let repeat = 0; repeat < MAX_PATIENT_REPLY_REPEAT_REQUESTS; repeat += 1) {
+      expect(counter.requestRepeat()).toBe(true)
+    }
+    expect(counter.requestRepeat()).toBe(false)
+
+    counter.reset()
+    expect(counter.requestRepeat()).toBe(true)
+  })
+
+  it('restores the repeat limit from the saved transcript without exceeding the cap', () => {
+    const counter = new PatientReplyRepeatCounter()
+    counter.restore(3)
+
+    expect(counter.requestRepeat()).toBe(true)
+    expect(counter.requestRepeat()).toBe(false)
+
+    counter.restore(99)
+    expect(counter.requestRepeat()).toBe(false)
+  })
+
+  it('restores only repeats matching the latest saved reply and sequence', () => {
+    expect(countPatientReplyRepeats(4, 'Patient answer', [
+      { kind: 'patient_repeat', sequence: 4, content: 'Patient answer' },
+      { kind: 'patient_repeat', sequence: 4, content: 'Patient answer' },
+      { kind: 'patient_repeat', sequence: 3, content: 'Patient answer' },
+      { kind: 'patient_repeat', sequence: 4, content: 'Different answer' },
+      { kind: 'repair', sequence: 4, content: 'Patient answer' }
+    ])).toBe(2)
+  })
+})
+
 describe('classifyVoiceRepair', () => {
   it.each([
     ['Excuse me. Repeat that please.', 'repeat'],
+    ['Could you say that again?', 'repeat'],
+    ['I did not catch that. Would you mind repeating the last part?', 'repeat'],
+    ['Could you repeat what you just said?', 'repeat'],
     ['Please speak louder.', 'louder'],
     ['Could you speak more slowly?', 'slower'],
     ['Please explain it in simpler words.', 'simpler'],

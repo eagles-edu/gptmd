@@ -23,11 +23,13 @@ import { createSessionEventWorker } from '../services/api/src/session-event-work
 import { createSessionIdentityVerificationWorker } from '../services/api/src/session-identity-verification-worker.ts'
 import { PATIENT_TURN_SCHEMA_VERSION } from '../services/api/src/session-contracts.ts'
 import { makePainEpisode } from '../tests/fixtures/pain-episodes.ts'
+import { TEST_PATIENT_CONTEXT } from '../tests/fixtures/patient-context.ts'
 import { getE2ECertificate } from './e2e-certificate.mjs'
 import {
   PATIENT_SCENARIO_POLICY_VERSION,
   PATIENT_SCENARIO_PROMPT_VERSION,
-  PATIENT_SCENARIO_SCHEMA_VERSION
+  PATIENT_SCENARIO_SCHEMA_VERSION,
+  scenarioIncludesSexualAbuseHistory
 } from '../services/api/src/patient-profile.ts'
 
 const require = createRequire(new URL('../services/api/package.json', import.meta.url))
@@ -89,11 +91,15 @@ const supabaseOrigin = `https://localhost:${supabasePort}`
 process.env.NUXT_PUBLIC_API_BASE = apiBase
 process.env.NUXT_PUBLIC_SUPABASE_URL = supabaseOrigin
 process.env.NUXT_PUBLIC_SUPABASE_KEY = 'phase-two-verification-test-key'
+console.error('[phase2-verify] Building the isolated Nuxt browser fixture.')
 await buildNuxtForVerifier()
+console.error('[phase2-verify] Nuxt fixture build completed.')
 
 const redis = createClient({ url: process.env.GPTMD_PHASE2_REDIS_URL ?? env.REDIS_URL })
 redis.on('error', () => undefined)
+console.error('[phase2-verify] Connecting to the isolated Redis database.')
 await redis.connect()
+console.error('[phase2-verify] Redis connection established.')
 const databaseConfiguration = await redis.sendCommand(['CONFIG', 'GET', 'databases'])
 const databaseCount = Number(databaseConfiguration?.databases)
 if (!Number.isInteger(databaseCount) || databaseCount < 2) {
@@ -143,6 +149,7 @@ let patientProfileId
 let apiServer
 let jwksServer
 let browserServer
+console.error('[phase2-verify] Creating the disposable PostgreSQL database.')
 let supabaseServer
 let browser
 let browserSessionId
@@ -152,7 +159,7 @@ let subjectId
 
 try {
   await adminPool.query(`CREATE DATABASE "${temporaryDatabase}"`)
-  testPool = new Pool({ connectionString: testUrl.toString(), max: 2 })
+  testPool = new Pool({ connectionString: testUrl.toString(), max: 4 })
   const migrationFiles = (await readdir(new URL('../services/api/migrations/', import.meta.url)))
     .filter((file) => /^\d{3}_.+\.sql$/.test(file))
     .sort()
@@ -237,10 +244,7 @@ try {
     history: [{ field: 'patientConcern', status: 'unknown', value: null }],
     currentPregnancyStatus: 'unknown', currentMenopausalStatus: 'unknown',
     patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [],
-    persona: {
-      mood: 'concerned', maturity: 'adult', verbosity: 'moderate',
-      educationLevel: 'college', willingnessToDisclose: 'gradual'
-    }
+    patientContext: TEST_PATIENT_CONTEXT
   }
   await testPool.query('INSERT INTO tenants (tenant_id) VALUES ($1)', [tenantId])
   await testPool.query(
@@ -392,6 +396,48 @@ try {
   const stateStore = createRedisPatientStateStore(redis)
   const principal = { tenantId, subjectId, role: 'learner' }
   const sessionStore = createPostgresSessionStore(testPool, stateStore)
+  const setupScenario = sessionStore.setupScenario.bind(sessionStore)
+  let concurrentSetupIdempotencyKey = null
+  let concurrentSetupCallCount = 0
+  let resolveConcurrentSetupCalls
+  const bothConcurrentSetupCalls = new Promise((resolve) => {
+    resolveConcurrentSetupCalls = resolve
+  })
+  sessionStore.setupScenario = async (...args) => {
+    if (args[1] === sessionId && args[2] === concurrentSetupIdempotencyKey) {
+      concurrentSetupCallCount += 1
+      if (concurrentSetupCallCount === 2) resolveConcurrentSetupCalls()
+    }
+    try {
+      return await setupScenario(...args)
+    } catch (error) {
+      const diagnostic = error && typeof error === 'object' && Array.isArray(error.issues)
+        ? {
+            name: error.name,
+            issues: error.issues.map((issue) => ({
+              path: issue.path,
+              code: issue.code,
+              message: issue.message
+            }))
+          }
+        : error instanceof Error
+          ? { name: error.name, message: error.message }
+          : { type: typeof error }
+      console.error('[phase2-verify] Scenario setup store diagnostic:', JSON.stringify(diagnostic))
+      throw error
+    }
+  }
+  const waitForConcurrentSetupCall = async () => {
+    let timeout
+    try {
+      await Promise.race([
+        bothConcurrentSetupCalls,
+        new Promise((resolve) => { timeout = setTimeout(resolve, 3_000) })
+      ])
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
   const providerTokenReservations = createPostgresProviderTokenReservationStore(testPool)
   const sessionArchiveStore = createPostgresSessionArchiveStore(testPool)
   const sessionArchiveErrors = []
@@ -467,6 +513,7 @@ try {
       }
       scenarioGenerationCount += 1
       const setupGeneration = scenarioGenerationCount
+      if (setupGeneration === 1) await waitForConcurrentSetupCall()
       const conversationId = setupGeneration === 1
         ? 'verification-conversation'
         : `verification-conversation-${setupGeneration}`
@@ -476,8 +523,15 @@ try {
       const reservation = await reserveTokens?.(900, 8_192)
       const addonTokensUsed = await reservation?.settle(usage.responseId, usage.totalTokens) ?? false
       generatedScenarios.set(scenarioSeed, { conversationId, usage })
+      const sexualAbuseHistory = scenarioIncludesSexualAbuseHistory(scenarioSeed)
+        ? {
+            field: 'sexualAbuseHistory', status: 'known',
+            value: 'The fictional patient reports a prior history; current effects are not established.'
+          }
+        : { field: 'sexualAbuseHistory', status: 'negative', value: 'No history of sexual abuse.' }
       return {
-        profile, conversationId, provider: 'openai', responseId: usage.responseId,
+        profile: { ...profile, history: [...profile.history, sexualAbuseHistory] },
+        conversationId, provider: 'openai', responseId: usage.responseId,
         usage, addonTokensUsed, abandonedConversationIds: []
       }
     },
@@ -543,17 +597,50 @@ try {
   if (forgedTokenResponse.status !== 401) {
     throw new Error('The real Express API accepted a token with a forged ES256 signature')
   }
-  const createdResponse = await fetch(`${apiBase}/api/sessions`, { method: 'POST', headers: authHeaders })
-  const createdSession = await createdResponse.json()
-  if (createdResponse.status !== 201 || createdSession.status !== 'initializing' ||
+  const sessionCreateKey = `verify-session-${randomBytes(6).toString('hex')}`
+  const sessionCreateHeaders = { ...authHeaders, 'idempotency-key': sessionCreateKey }
+  const concurrentCreateResponses = await Promise.all([
+    fetch(`${apiBase}/api/sessions`, { method: 'POST', headers: sessionCreateHeaders }),
+    fetch(`${apiBase}/api/sessions`, { method: 'POST', headers: sessionCreateHeaders })
+  ])
+  const concurrentCreatedSessions = await Promise.all(concurrentCreateResponses.map((response) => response.json()))
+  const createdSession = concurrentCreatedSessions[0]
+  if (concurrentCreateResponses.some((response) => response.status !== 201) ||
+      concurrentCreatedSessions.some((session) => session.sessionId !== createdSession.sessionId) ||
+      createdSession.status !== 'initializing' ||
       !/^[A-Za-z0-9_-]{43}$/.test(createdSession.sessionId ?? '') ||
       createdSession.versions?.promptVersion !== PATIENT_SCENARIO_PROMPT_VERSION ||
       createdSession.versions?.modelVersion !== 'gpt-6-luna' ||
       createdSession.versions?.schemaVersion !== PATIENT_SCENARIO_SCHEMA_VERSION ||
       createdSession.versions?.policyVersion !== PATIENT_SCENARIO_POLICY_VERSION) {
-    throw new Error(`API did not create the authenticated session: ${JSON.stringify(createdSession)}`)
+    throw new Error(`Concurrent same-key session creation did not return one authenticated session: ${JSON.stringify({
+      statuses: concurrentCreateResponses.map((response) => response.status),
+      sessions: concurrentCreatedSessions
+    })}`)
   }
   sessionId = createdSession.sessionId
+  const repeatedCreateResponse = await fetch(`${apiBase}/api/sessions`, {
+    method: 'POST', headers: sessionCreateHeaders
+  })
+  const repeatedCreatedSession = await repeatedCreateResponse.json()
+  if (repeatedCreateResponse.status !== 201 || repeatedCreatedSession.sessionId !== sessionId) {
+    throw new Error('Repeating authenticated session creation with the same idempotency key did not return the original session')
+  }
+  const conflictingCreateResponse = await fetch(`${apiBase}/api/sessions`, {
+    method: 'POST',
+    headers: { ...sessionCreateHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ groupCode: 'different-group' })
+  })
+  const conflictingCreatedSession = await conflictingCreateResponse.json()
+  const ownedSessionCountAfterConflict = await testPool.query(
+    `SELECT count(*)::int AS count FROM app_sessions WHERE tenant_id = $1 AND subject_id = $2`,
+    [tenantId, subjectId]
+  )
+  if (conflictingCreateResponse.status !== 409 ||
+      conflictingCreatedSession.error !== 'Session creation key was already used with a different request' ||
+      ownedSessionCountAfterConflict.rows[0]?.count !== 1) {
+    throw new Error('Reusing a session-creation key with changed request data did not conflict without creating another session')
+  }
   const storedIdentity = await testPool.query(
     `SELECT patient_profile_id FROM app_sessions WHERE session_id = $1 AND tenant_id = $2 AND subject_id = $3`,
     [sessionId, tenantId, subjectId]
@@ -561,19 +648,25 @@ try {
   patientProfileId = storedIdentity.rows[0]?.patient_profile_id
   if (!patientProfileId) throw new Error('PostgreSQL did not persist the reserved patient-profile ID')
 
-  const setupKey = `verify-setup-${randomBytes(6).toString('hex')}`
+  const setupKey = `verify-setup-concurrent-${randomBytes(6).toString('hex')}`
+  concurrentSetupIdempotencyKey = setupKey
   const sendSetup = () => fetch(`${apiBase}/api/sessions/${sessionId}/setup`, {
     method: 'POST', headers: { ...authHeaders, 'idempotency-key': setupKey }
   })
-  const setupResponse = await sendSetup()
-  const setup = await setupResponse.json()
+  const [setupResponse, concurrentSetupResponse] = await Promise.all([sendSetup(), sendSetup()])
+  const [setup, concurrentSetup] = await Promise.all([setupResponse.json(), concurrentSetupResponse.json()])
   if (setupResponse.status !== 200 || setup.status !== 'ready' || setup.sessionId !== sessionId ||
+      concurrentSetupResponse.status !== 200 || JSON.stringify(concurrentSetup) !== JSON.stringify(setup) ||
+      concurrentSetupCallCount !== 2 || scenarioGenerationCount !== 1 ||
       setup.readiness?.profile !== true || setup.readiness?.redis !== true ||
       setup.readiness?.conversation !== true || setup.patient?.fullName !== profile.fullName ||
       setup.addonSpendNotice !== true ||
       setup.patient?.dateOfBirth !== profile.dateOfBirth || setup.patient?.reasonForVisit !== profile.reasonForVisit ||
       Object.hasOwn(setup.patient ?? {}, 'diagnosis')) {
-    throw new Error(`API setup did not return the learner-safe ready profile: ${JSON.stringify(setup)}`)
+    throw new Error(`Concurrent same-key API setup did not reuse one learner-safe ready profile: ${JSON.stringify({
+      first: setup, concurrent: concurrentSetup, generations: scenarioGenerationCount,
+      setupCalls: concurrentSetupCallCount
+    })}`)
   }
   const scenarioRow = await testPool.query(
     `SELECT scenario_id, profile_digest, provider_conversation_id, scenario_provider, prompt_version,
@@ -1203,6 +1296,47 @@ try {
     throw new Error('Pending denial, download authorization, and completed byte-count events were not all persisted')
   }
 
+  const simulatedExpiry = new Date(Date.now() - 60_000)
+  const simulatedTerminalAt = new Date(simulatedExpiry.getTime() - 72 * 60 * 60 * 1000)
+  await testPool.query(
+    `UPDATE session_archive_artifacts
+     SET terminal_at = $2, expires_at = $3
+     WHERE session_id = $1`,
+    [sessionId, simulatedTerminalAt, simulatedExpiry]
+  )
+  await testPool.query(
+    `UPDATE session_archive_jobs SET download_expires_at = $2 WHERE session_id = $1`,
+    [sessionId, simulatedExpiry]
+  )
+  await testPool.query(
+    `UPDATE session_audio_recording_consents SET expires_at = $2 WHERE session_id = $1`,
+    [sessionId, simulatedExpiry]
+  )
+  const expiredDownloadResponse = await fetch(`${apiBase}/api/sessions/${sessionId}/archive/download`, {
+    headers: authHeaders
+  })
+  if (expiredDownloadResponse.status !== 410) {
+    throw new Error('The API did not deny a new download after the terminal-time +72-hour cutoff')
+  }
+  const expiredEngagement = await testPool.query(
+    `SELECT result FROM download_engagement WHERE session_id = $1 AND result = 'expired'`, [sessionId]
+  )
+  if (expiredEngagement.rows.length !== 1) {
+    throw new Error('The post-expiry download denial was not recorded as an expired engagement')
+  }
+  if (await sessionArchiveWorker.processOnce() !== 0) {
+    throw new Error('The archive maintenance worker unexpectedly built another artifact during expiry pruning')
+  }
+  const prunedContent = await testPool.query(
+    `SELECT
+       (SELECT count(*)::int FROM session_archive_artifacts WHERE session_id = $1) AS artifacts,
+       (SELECT count(*)::int FROM session_audio_segments WHERE session_id = $1) AS audio_segments`,
+    [sessionId]
+  )
+  if (Number(prunedContent.rows[0]?.artifacts) !== 0 || Number(prunedContent.rows[0]?.audio_segments) !== 0) {
+    throw new Error('The archive worker did not prune expired artifact and audio content')
+  }
+
   await redis.sendCommand(['DEL', `gptmd:session:${sessionId}`, `gptmd:patient:${patientProfileId}`, `gptmd:retries:${sessionId}`])
   await sessionStore.ensureLiveState?.(principal, sessionId)
   const recovered = await stateStore.read(sessionId)
@@ -1368,7 +1502,11 @@ try {
   await interviewTab.click()
   await page.getByLabel('Your next question').fill('What is your biggest concern?')
   await page.getByRole('button', { name: 'Send question' }).click()
-  await page.getByText('I am worried about what is causing the pain.', { exact: true }).waitFor({ state: 'visible' })
+  const patientConcernReply = 'I am worried about what is causing the pain.'
+  await page.locator('.message-patient').getByText(patientConcernReply, { exact: true }).waitFor({ state: 'visible' })
+  const browserHistoryReview = page.getByTestId('history-review')
+  await browserHistoryReview.locator('summary').click()
+  await browserHistoryReview.getByText(patientConcernReply, { exact: true }).waitFor({ state: 'visible' })
   if (browserApiErrors.length) throw new Error(`Browser encounter API requests failed: ${browserApiErrors.join('; ')}`)
   if (scenarioGenerationCount !== 2 ||
       patientTurnGenerationCounts.get('verification-conversation-2') !== 1) {
@@ -1431,6 +1569,35 @@ try {
     throw new Error('Organization AI-time usage summary did not match persisted tenant provider usage')
   }
 
+  const cancellationPhaseResponse = await fetch(`${apiBase}/api/sessions/${browserSessionId}/assessment-phase`, {
+    method: 'POST', headers: authHeaders
+  })
+  const cancellationPhase = await cancellationPhaseResponse.json()
+  if (cancellationPhaseResponse.status !== 200 || cancellationPhase.phase !== 'assessment' ||
+      await worker.processOnce() !== 1) {
+    throw new Error('The browser-created session could not durably enter assessment before cancellation')
+  }
+  const cancellationDraftFields = {
+    summary: 'Pain has limited daily activities.',
+    differential: '',
+    rationale: '',
+    plan: ''
+  }
+  const cancellationDraftResponse = await fetch(`${apiBase}/api/sessions/${browserSessionId}/assessment-draft`, {
+    method: 'PUT',
+    headers: { ...authHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ revision: 1, ...cancellationDraftFields })
+  })
+  const cancellationDraft = await cancellationDraftResponse.json()
+  const cancellationDraftRow = await testPool.query(
+    `SELECT revision, fields FROM app_assessment_drafts WHERE session_id = $1 AND tenant_id = $2 AND subject_id = $3`,
+    [browserSessionId, tenantId, subjectId]
+  )
+  if (cancellationDraftResponse.status !== 200 || cancellationDraft.revision !== 1 ||
+      cancellationDraftRow.rows[0]?.fields?.summary !== cancellationDraftFields.summary) {
+    throw new Error('The browser-created session did not durably save its assessment draft before cancellation')
+  }
+
   const browserCancellationResponse = await fetch(`${apiBase}/api/sessions/${browserSessionId}/cancel`, {
     method: 'POST', headers: authHeaders
   })
@@ -1453,7 +1620,8 @@ try {
     `SELECT s.status, o.outcome, o.final_turn_sequence,
             (SELECT count(*)::int FROM session_events e
              WHERE e.session_id = s.session_id AND e.event_type = 'terminal') AS terminal_events,
-            (SELECT count(*)::int FROM session_archive_jobs j WHERE j.session_id = s.session_id) AS archive_jobs
+            (SELECT count(*)::int FROM session_archive_jobs j WHERE j.session_id = s.session_id) AS archive_jobs,
+            (SELECT count(*)::int FROM app_assessment_drafts d WHERE d.session_id = s.session_id) AS assessment_drafts
      FROM app_sessions s JOIN session_outcomes o USING (session_id)
      WHERE s.session_id = $1`,
     [browserSessionId]
@@ -1462,11 +1630,14 @@ try {
       cancelledSession.rows[0]?.outcome !== 'cancelled' ||
       Number(cancelledSession.rows[0]?.final_turn_sequence) !== 1 ||
       Number(cancelledSession.rows[0]?.terminal_events) !== 1 ||
-      Number(cancelledSession.rows[0]?.archive_jobs) !== 1) {
-    throw new Error('Cancellation did not persist one matching terminal outcome and archive job')
+      Number(cancelledSession.rows[0]?.archive_jobs) !== 1 ||
+      Number(cancelledSession.rows[0]?.assessment_drafts) !== 0) {
+    throw new Error('Cancellation did not persist one terminal outcome/archive job and remove its assessment draft')
   }
 
-  const anthropicCreatedResponse = await fetch(`${apiBase}/api/sessions`, { method: 'POST', headers: authHeaders })
+  const anthropicCreatedResponse = await fetch(`${apiBase}/api/sessions`, {
+    method: 'POST', headers: { ...authHeaders, 'idempotency-key': `verify-anthropic-session-${randomBytes(6).toString('hex')}` }
+  })
   const anthropicCreated = await anthropicCreatedResponse.json()
   if (anthropicCreatedResponse.status !== 201 || anthropicCreated.status !== 'initializing') {
     throw new Error('Could not create the isolated scenario for Anthropic provider-pin verification')
@@ -1568,7 +1739,7 @@ try {
   process.stdout.write(JSON.stringify({
     isolatedRedisDatabase,
     redisAppendFsync: 'everysec',
-    setup: 'real Express routes authorized a learner, created PostgreSQL session IDs, generated one deterministic fictional case, returned only learner-safe fields, stored and idempotently verified the complete session identity binding, and reused the committed scenario on same-key retry',
+    setup: 'real Express routes authorized a learner, concurrent same-key creation requests reused one PostgreSQL session, concurrent same-key setup requests returned one generated deterministic fictional case without duplicate generation, returned only learner-safe fields, stored and idempotently verified the complete session identity binding, and reused the committed scenario on a later same-key retry',
     sessionResume: 'owner-scoped current-encounter lookup resumed the same ready session and rebuilt the same Redis identity from PostgreSQL after deleting Redis session, profile, retry, and owner-index keys',
     turnRetry: 'saved reply returned; accepted turn and disclosure events emitted atomically',
     transcript: 'ordered learner/patient utterances and append-only voice repair projected with time, phase, modality, and stable IDs; same-ID retries are idempotent and conflicting retries are rejected',
@@ -1582,8 +1753,9 @@ try {
     assessmentOutcome: 'confirmed phase, unscored submission, and terminal events persisted in order',
     archiveJob: 'one pending archive job was committed with the terminal outcome and remained unique on event replay',
     sessionArchive: 'real Express consent and learner-upload routes plus stored synthetic patient audio produced a two-sided ZIP with verified transcript, manifest, exact recording bytes, 72-hour expiry metadata, and download byte counts',
+    archiveMaintenance: 'after simulated terminal-time +72-hour expiry, new download was denied and recorded; the background archive worker pruned the expired ZIP and both synthetic audio segments while retaining the durable session record',
     terminalRedisExpiry: `terminal commit and PostgreSQL recovery both set session, patient, and retry keys to ${expectedRedisExpiry} (terminal event +20 minutes)`,
-    browserCancellation: 'authenticated browser-created session cancellation persisted through Express, Redis, and PostgreSQL; repeat returned cancelled without duplicating terminal event or archive job',
+    browserCancellation: 'authenticated browser-created session saved an assessment draft, cancellation persisted through Express, Redis, and PostgreSQL and removed the draft in the terminal transaction; repeat returned cancelled without duplicating terminal event or archive job',
     scenarioProviderFailover: 'a disposable Anthropic-generated session persisted a nullable OpenAI conversation reference, passed PostgreSQL identity verification, pinned its first patient turn to Anthropic, and recorded both usage events with explicit provider labels',
     assessmentDraft: 'partial assessment fields survive owner-scoped restore; monotonically increasing revisions reject late stale saves',
     realtimeAudioUsage: 'migration 023 applied to the disposable database; provider-event duration stored once despite duplicate delivery and observer interruption persisted without storing transcript text',
@@ -1636,6 +1808,15 @@ try {
     rateLimitKeys.push(hashRateLimitKey('identity', `${tenantId}\0${subjectId}`))
   }
   await redis.sendCommand(['DEL', ...rateLimitKeys])
+  // This verifier selected a non-default logical database only after confirming
+  // that it was empty. Clear the whole isolated database so auxiliary sessions
+  // created by browser/API checks cannot survive the run.
+  await redis.sendCommand(['FLUSHDB'])
+  const remainingRedisKeys = Number(await redis.sendCommand(['DBSIZE']))
+  if (remainingRedisKeys !== 0) {
+    console.error(`[phase2-verify] Isolated Redis database still contains ${remainingRedisKeys} keys after cleanup.`)
+    process.exitCode = 1
+  }
   await testPool?.end()
   await adminPool.query(`DROP DATABASE IF EXISTS "${temporaryDatabase}"`)
   await adminPool.end()

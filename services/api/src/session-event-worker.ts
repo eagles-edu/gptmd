@@ -361,7 +361,10 @@ async function persistEvent(pool: Pool, event: SessionHistoryEvent): Promise<voi
         existing.event_type === event.eventType && existing.payload_matches &&
         existing.occurred_at.getTime() === Date.parse(event.occurredAt)
       if (!matches) throw new Error('A durable event ID was reused with different content')
-      if (event.eventType === 'terminal') await ensureArchiveJob(client, event)
+      if (event.eventType === 'terminal') {
+        if (event.payload.outcome === 'cancelled') await deleteAssessmentDraft(client, event.sessionId)
+        await ensureArchiveJob(client, event)
+      }
       if (event.eventType === 'accepted_turn') {
         const usageRows = await client.query<{
           provider: string
@@ -484,7 +487,15 @@ async function persistTerminalOutcome(
      ) VALUES ($1, $2, $3, $4, NULL, $5, $6)`,
     [event.sessionId, terminal.eventId, terminal.outcome, terminal.finalTurnSequence, terminal.reason, terminal.occurredAt]
   )
+  if (terminal.outcome === 'cancelled') await deleteAssessmentDraft(client, event.sessionId)
   await ensureArchiveJob(client, event)
+}
+
+async function deleteAssessmentDraft(client: PoolClient, sessionId: string): Promise<void> {
+  await client.query(
+    `DELETE FROM app_assessment_drafts WHERE session_id = $1`,
+    [sessionId]
+  )
 }
 
 async function ensureArchiveJob(

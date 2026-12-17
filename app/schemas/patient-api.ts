@@ -3,7 +3,7 @@ import { z } from 'zod'
 const SessionVersionPinsSchema = z.object({
   promptVersion: z.string().min(1),
   modelVersion: z.string().min(1),
-  schemaVersion: z.literal(8),
+  schemaVersion: z.union([z.literal(8), z.literal(9)]),
   policyVersion: z.string().min(1)
 }).strict()
 
@@ -86,8 +86,18 @@ export type PatientSetupResult = z.infer<typeof SetupResponseSchema>
 export const TurnResponseSchema = z.object({
   turnId: z.string().min(1),
   text: z.string().min(1),
+  historyFacts: z.array(z.object({
+    factId: z.string().min(1),
+    turnId: z.string().min(1),
+    turnSequence: z.number().int().positive(),
+    field: z.string().min(1),
+    section: z.string().min(1),
+    value: z.union([z.string(), z.number(), z.array(z.string())]),
+    painEpisodeId: z.enum(['pain-1', 'pain-2']).nullable()
+  }).strict()).default([]),
   addonSpendNotice: z.boolean().default(false)
 }).strict()
+export type LearnerHistoryFact = z.infer<typeof TurnResponseSchema>['historyFacts'][number]
 
 export const AudioTranscriptionCallSchema = z.object({
   answerSdp: z.string().min(1),
@@ -139,6 +149,7 @@ export const CurrentEncounterResponseSchema = z.object({
       learnerMessage: z.string().min(1).max(8_000),
       patientResponse: z.string().min(1).max(8_000)
     }).strict()),
+    historyFacts: TurnResponseSchema.shape.historyFacts,
     localUtterances: z.array(LocalTranscriptUtteranceSchema),
     assessmentDraft: z.object({
       revision: z.number().int().positive(),

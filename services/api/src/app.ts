@@ -1405,6 +1405,11 @@ export function createApiApp(dependencies: ApiDependencies): Express {
       return
     }
     try {
+      const idempotencyKey = request.header('idempotency-key')
+      if (!idempotencyKey || !/^[\x21-\x7e]{8,200}$/.test(idempotencyKey)) {
+        response.status(400).json({ error: 'A printable Idempotency-Key of 8 to 200 characters is required' })
+        return
+      }
       const requestedGroupCode = request.body?.groupCode
       if (requestedGroupCode !== undefined &&
           (typeof requestedGroupCode !== 'string' || !/^[a-z][a-z0-9_-]{1,39}$/.test(requestedGroupCode))) {
@@ -1417,9 +1422,7 @@ export function createApiApp(dependencies: ApiDependencies): Express {
         schemaVersion: PATIENT_SCENARIO_SCHEMA_VERSION,
         policyVersion: PATIENT_SCENARIO_POLICY_VERSION
       }
-      const result = requestedGroupCode === undefined
-        ? await store.createSession(principal, versions)
-        : await store.createSession(principal, versions, requestedGroupCode)
+      const result = await store.createSession(principal, versions, idempotencyKey, requestedGroupCode)
       if (typeof result === 'object' && result.status === 'group_selection_required') {
         response.status(409).json({
           error: 'Choose one assigned budget group for this session',
@@ -1428,6 +1431,10 @@ export function createApiApp(dependencies: ApiDependencies): Express {
         return
       }
       if (typeof result === 'string') {
+        if (result === 'idempotency_conflict') {
+          response.status(409).json({ error: 'Session creation key was already used with a different request' })
+          return
+        }
         if (result === 'group_assignment_missing') {
           response.status(403).json({ error: 'A budget group must be assigned before starting a session' })
           return
@@ -1646,6 +1653,7 @@ export function createApiApp(dependencies: ApiDependencies): Express {
         response.json({
           turnId: result.turnId,
           text: result.patientResponse,
+          historyFacts: result.historyFacts ?? [],
           addonSpendNotice: result.addonSpendNotice
         })
         return

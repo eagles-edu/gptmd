@@ -1,10 +1,11 @@
 import { z } from 'zod'
 import {
-  PATIENT_SCENARIO_SCHEMA_VERSION,
+  PatientScenarioSchemaVersionSchema,
   PATIENT_HISTORY_FIELDS,
   PAIN_EPISODE_FIELDS,
   MAX_PAIN_EPISODES,
   MAX_PAIN_HISTORY_REFS,
+  patientScenarioProfileSchemaForVersion,
   PatientScenarioProfileSchema
 } from './patient-profile.ts'
 import { LearnerPatientProfileSchema } from './patient-setup.ts'
@@ -16,7 +17,7 @@ export const PATIENT_TURN_SCHEMA_VERSION = 4 as const
 export const SessionVersionPinsSchema = z.object({
   promptVersion: z.string().trim().min(1).max(100),
   modelVersion: z.string().trim().min(1).max(200),
-  schemaVersion: z.literal(PATIENT_SCENARIO_SCHEMA_VERSION),
+  schemaVersion: PatientScenarioSchemaVersionSchema,
   policyVersion: z.string().trim().min(1).max(100)
 }).strict()
 export type SessionVersionPins = z.infer<typeof SessionVersionPinsSchema>
@@ -41,11 +42,20 @@ const PatientReportedValueSchema = z.union([
 /** Immutable, app-owned snapshot of the validated patient canon for one visit. */
 export const ImmutablePatientScenarioSchema = z.object({
   scenarioId: OpaqueIdSchema,
-  schemaVersion: z.literal(PATIENT_SCENARIO_SCHEMA_VERSION),
+  schemaVersion: PatientScenarioSchemaVersionSchema,
   createdAt: UtcTimestampSchema,
   profileDigest: z.string().regex(/^[a-f0-9]{64}$/),
   profile: PatientScenarioProfileSchema
-}).strict()
+}).strict().superRefine((scenario, context) => {
+  const compatibleProfile = patientScenarioProfileSchemaForVersion(scenario.schemaVersion).safeParse(scenario.profile)
+  if (!compatibleProfile.success) {
+    context.addIssue({
+      code: 'custom',
+      path: ['profile'],
+      message: `Patient profile does not satisfy schema version ${scenario.schemaVersion}`
+    })
+  }
+})
 
 export type ImmutablePatientScenario = z.infer<typeof ImmutablePatientScenarioSchema>
 
@@ -75,6 +85,18 @@ export const PatientReportedPainFactSchema = z.object({
   recordedAt: UtcTimestampSchema
 }).strict()
 export type PatientReportedPainFact = z.infer<typeof PatientReportedPainFactSchema>
+
+/** Learner-facing projection of a fact explicitly disclosed during history taking. */
+export const LearnerHistoryFactSchema = z.object({
+  factId: OpaqueIdSchema,
+  turnId: OpaqueIdSchema,
+  turnSequence: z.number().int().positive(),
+  field: z.string().trim().min(1).max(100),
+  section: z.string().trim().min(1).max(120),
+  value: PatientReportedValueSchema,
+  painEpisodeId: PainEpisodeIdSchema.nullable()
+}).strict()
+export type LearnerHistoryFact = z.infer<typeof LearnerHistoryFactSchema>
 
 export const PainHistoryCoverageSchema = z.object({
   painEpisodeId: PainEpisodeIdSchema.nullable(),
@@ -295,6 +317,7 @@ const EncounterRestoreSnapshotSchema = z.object({
   phase: EncounterPhaseSchema.nullable(),
   currentTurnSequence: z.number().int().nonnegative(),
   transcript: z.array(EncounterTranscriptTurnSchema),
+  historyFacts: z.array(LearnerHistoryFactSchema).default([]),
   localUtterances: z.array(LocalTranscriptUtteranceSchema),
   assessmentDraft: z.object({
     revision: z.number().int().positive(),

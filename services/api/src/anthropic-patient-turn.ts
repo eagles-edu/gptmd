@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import type { ProviderTokenReservation } from './provider-token-reservations.ts'
 import { ANTHROPIC_HAIKU_FAILOVER_MODEL, type AnthropicMessagesClient } from './anthropic-messages.ts'
-import { PatientTurnModelOutputSchema, PATIENT_TURN_INSTRUCTIONS, PATIENT_TURN_MAX_OUTPUT_TOKENS, matchHistoryCueFields, matchPainCueFields, type PatientTurnGenerationContext } from './patient-turn.ts'
+import { PatientTurnModelOutputSchema, PATIENT_TURN_MAX_OUTPUT_TOKENS, hasCompletePatientCanonPrompt, matchHistoryCueFields, matchPainCueFields, patientTurnInstructionsForVersion, type PatientTurnGenerationContext } from './patient-turn.ts'
 import type { ProviderUsageSample } from './session-contracts.ts'
 import { estimateAnthropicHaiku55Cost } from './provider-cost.ts'
 
@@ -48,7 +48,16 @@ export async function generateAnthropicPatientTurn(
       reasonForVisit: context.profile.reasonForVisit,
       currentPregnancyStatus: context.profile.currentPregnancyStatus,
       currentMenopausalStatus: context.profile.currentMenopausalStatus,
-      persona: context.profile.persona,
+      ...('patientContext' in context.profile
+        ? { patientContext: context.profile.patientContext }
+        : { persona: context.profile.persona }),
+      ...(hasCompletePatientCanonPrompt(context.versions.promptVersion)
+        ? {
+            patientKnownHistory: context.profile.history,
+            patientBeliefs: context.profile.patientBeliefs,
+            patientKnownPainEpisodes: context.profile.painEpisodes
+          }
+        : {}),
       relevantHistory,
       painHistoryStatus: matchedPainFields.size > 0 ? context.profile.painHistoryStatus : undefined,
       relevantPainEpisodes
@@ -61,7 +70,7 @@ export async function generateAnthropicPatientTurn(
   }
   const request = {
     model: ANTHROPIC_HAIKU_FAILOVER_MODEL,
-    system: PATIENT_TURN_INSTRUCTIONS,
+    system: patientTurnInstructionsForVersion(context.versions.promptVersion),
     messages: [{ role: 'user' as const, content: JSON.stringify(input) }],
     outputConfig: {
       format: {

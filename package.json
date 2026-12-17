@@ -26,6 +26,7 @@
     "api:start": "npm --prefix services/api run start",
     "verify:phase2": "npm --prefix services/api exec -- tsx scripts/verify-phase2-session-history.mjs",
     "verify:live-session-loop": "npm --prefix services/api exec -- tsx -- scripts/verify-live-session-loop.mts",
+    "review:patient-individuality": "npm --prefix services/api exec -- tsx -- scripts/review-patient-individuality-live.mts",
     "verify:live-realtime-transcription": "npm run verify:live-session-loop -- --run-live --with-live-audio",
     "db:up": "docker compose --env-file .env -f ops/postgres.compose.yml up -d",
     "db:down": "docker compose --env-file .env -f ops/postgres.compose.yml down",

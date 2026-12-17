@@ -18,16 +18,19 @@ import {
   type AssessmentSubmission,
   type ProviderUsageSample,
   type SessionTurn,
+  type LearnerHistoryFact,
   type TerminalEvent,
   type LearnerInputModality,
   type LocalTranscriptUtterance,
   type LocalUtteranceRequest
 } from './session-contracts.ts'
+import { projectLearnerHistoryFacts } from './learner-history.ts'
 import {
   PATIENT_SCENARIO_POLICY_VERSION,
   SUPPORTED_PATIENT_SCENARIO_PROMPT_VERSIONS,
-  PATIENT_SCENARIO_SCHEMA_VERSION,
-  PatientScenarioProfileSchema,
+  isPatientScenarioSchemaVersionCompatible,
+  isSupportedPatientScenarioSchemaVersion,
+  parsePatientScenarioProfileForPrompt,
   isPatientScenarioConsistent,
   type GeneratedPatientScenario,
   type PatientScenarioVersionPins
@@ -82,6 +85,7 @@ export type CurrentEncounterRecord = {
   transcript: Array<Pick<SessionTurn,
     'turnId' | 'sequence' | 'acceptedAt' | 'phase' | 'learnerModality' | 'learnerMessage' | 'patientResponse'
   >>
+  historyFacts: LearnerHistoryFact[]
   localUtterances: LocalTranscriptUtterance[]
   assessmentDraft: {
     revision: number
@@ -116,13 +120,20 @@ export type ScenarioSetupResult =
   | 'entitlement_denied'
 
 export type StoreResult = 'allowed' | 'membership_missing' | 'entitlement_denied' | 'quota_exceeded'
-export type CreateSessionError = StoreResult | 'group_assignment_missing' | 'group_assignment_denied'
+export type CreateSessionError = StoreResult | 'group_assignment_missing' | 'group_assignment_denied' | 'idempotency_conflict'
 export type CreateSessionResult = SessionRecord | CreateSessionError | {
   status: 'group_selection_required'
   availableGroups: Array<{ code: string; name: string }>
 }
 export type PatientTurnResult =
-  | { status: 'accepted' | 'duplicate'; turnId: string; sequence: number; patientResponse: string; addonSpendNotice: boolean }
+  | {
+      status: 'accepted' | 'duplicate'
+      turnId: string
+      sequence: number
+      patientResponse: string
+      addonSpendNotice: boolean
+      historyFacts: ReturnType<typeof projectLearnerHistoryFacts>
+    }
   | 'not_found'
   | 'not_ready'
   | 'turn_in_progress'
@@ -181,6 +192,7 @@ export interface SessionStore {
   createSession(
     principal: AuthenticatedPrincipal,
     versions: PatientScenarioVersionPins,
+    idempotencyKey: string,
     requestedGroupCode?: string
   ): Promise<CreateSessionResult>
   setupScenario(
@@ -411,7 +423,7 @@ async function releaseSessionMutationLock(
   stateStore: PatientStateStore,
   sessionId: string,
   lockToken: string,
-  operation: 'assessment_phase' | 'assessment_submission' | 'local_utterance' | 'session_cancellation'
+  operation: 'assessment_phase' | 'assessment_draft' | 'assessment_submission' | 'local_utterance' | 'session_cancellation'
 ): Promise<void> {
   try {
     await stateStore.releaseTurnLock(sessionId, lockToken)
@@ -632,8 +644,12 @@ export function createPostgresSessionStore(
       )
     },
 
-    async createSession(principal, versions, requestedGroupCode) {
+    async createSession(principal, versions, idempotencyKey, requestedGroupCode) {
       const client = await pool.connect()
+      const idempotencyKeyHash = createHash('sha256').update(idempotencyKey).digest('hex')
+      const requestHash = createHash('sha256')
+        .update(JSON.stringify({ groupCode: requestedGroupCode ?? null }))
+        .digest('hex')
       try {
         await client.query('BEGIN')
         const workspace = await client.query(
@@ -662,6 +678,46 @@ export function createPostgresSessionStore(
         if (!row.enabled) {
           await client.query('ROLLBACK')
           return 'entitlement_denied'
+        }
+        const priorCreation = await client.query<{
+          session_id: string
+          created_at: Date
+          prompt_version: string
+          model_version: string
+          schema_version: number
+          policy_version: string
+          ai_budget_group_code: string | null
+          creation_request_hash: string
+        }>(
+          `SELECT session_id, created_at, prompt_version, model_version, schema_version,
+                  policy_version, ai_budget_group_code, creation_request_hash
+           FROM app_sessions
+           WHERE tenant_id = $1 AND subject_id = $2 AND creation_idempotency_key_hash = $3
+           FOR UPDATE`,
+          [principal.tenantId, principal.subjectId, idempotencyKeyHash]
+        )
+        const prior = priorCreation.rows[0]
+        if (prior) {
+          if (prior.creation_request_hash !== requestHash) {
+            await client.query('ROLLBACK')
+            return 'idempotency_conflict'
+          }
+          await client.query('COMMIT')
+          const createdAt = prior.created_at.toISOString()
+          const priorVersions = SessionVersionPinsSchema.parse({
+            promptVersion: prior.prompt_version,
+            modelVersion: prior.model_version,
+            schemaVersion: prior.schema_version,
+            policyVersion: prior.policy_version
+          })
+          return {
+            sessionId: prior.session_id,
+            status: 'initializing',
+            createdAt,
+            updatedAt: createdAt,
+            versions: priorVersions,
+            aiBudgetGroupCode: prior.ai_budget_group_code
+          }
         }
         const budgetSettings = await client.query<{ settings: unknown }>(
           `SELECT settings FROM tenant_ai_time_budget_settings
@@ -740,9 +796,10 @@ export function createPostgresSessionStore(
           `INSERT INTO app_sessions (
              session_id, patient_profile_id, scenario_seed, tenant_id, subject_id, status,
              prompt_version, model_version, schema_version, policy_version,
-             ai_budget_group_code, ai_budget_department_code, ai_budget_department_assigned_at
+             ai_budget_group_code, ai_budget_department_code, ai_budget_department_assigned_at,
+             creation_idempotency_key_hash, creation_request_hash
            )
-           VALUES ($1, $2, $3, $4, $5, 'initializing', $6, $7, $8, $9, $10, $11, $12)
+           VALUES ($1, $2, $3, $4, $5, 'initializing', $6, $7, $8, $9, $10, $11, $12, $13, $14)
            RETURNING created_at, updated_at`,
           [
             sessionId,
@@ -756,7 +813,9 @@ export function createPostgresSessionStore(
             versions.policyVersion,
             budgetGroupCode,
             budgetDepartmentCode,
-            budgetDepartmentAssignedAt
+            budgetDepartmentAssignedAt,
+            idempotencyKeyHash,
+            requestHash
           ]
         )
         await client.query('COMMIT')
@@ -804,7 +863,7 @@ export function createPostgresSessionStore(
           return 'entitlement_denied'
         }
 
-        if (session.schema_version !== PATIENT_SCENARIO_SCHEMA_VERSION) {
+        if (!isSupportedPatientScenarioSchemaVersion(session.schema_version)) {
           await client.query('ROLLBACK')
           return 'version_unavailable'
         }
@@ -827,7 +886,8 @@ export function createPostgresSessionStore(
         const versions = toVersionPins(session)
         if (
           !SUPPORTED_PATIENT_SCENARIO_PROMPT_VERSIONS.includes(versions.promptVersion as typeof SUPPORTED_PATIENT_SCENARIO_PROMPT_VERSIONS[number]) ||
-          versions.policyVersion !== PATIENT_SCENARIO_POLICY_VERSION
+          versions.policyVersion !== PATIENT_SCENARIO_POLICY_VERSION ||
+          !isPatientScenarioSchemaVersionCompatible(versions.promptVersion, versions.schemaVersion)
         ) {
           await client.query('ROLLBACK')
           return 'version_unavailable'
@@ -850,7 +910,7 @@ export function createPostgresSessionStore(
             await client.query('ROLLBACK')
             return 'invalid_state'
           }
-          const profile = PatientScenarioProfileSchema.parse(savedRow.profile_json)
+          const profile = parsePatientScenarioProfileForPrompt(versions.promptVersion, savedRow.profile_json)
           const scenario = ImmutablePatientScenarioSchema.parse({
             scenarioId: savedRow.scenario_id,
             schemaVersion: versions.schemaVersion,
@@ -940,7 +1000,7 @@ export function createPostgresSessionStore(
             await recordProviderUsage(normalizedUsage)
           }
         }
-        const profile = PatientScenarioProfileSchema.parse(generated.profile)
+        const profile = parsePatientScenarioProfileForPrompt(versions.promptVersion, generated.profile)
         const presentationSettings = generated.presentationSettings
           ? PatientVariantPresentationSettingsSchema.parse(generated.presentationSettings)
           : null
@@ -1078,7 +1138,8 @@ export function createPostgresSessionStore(
             ? {
                 status: 'duplicate', turnId: prior.turnId, sequence: prior.sequence,
                 patientResponse: prior.patientResponse,
-                addonSpendNotice: Boolean(ownerRow.addon_tokens_used && !ownerRow.addon_notice_acknowledged)
+                addonSpendNotice: Boolean(ownerRow.addon_tokens_used && !ownerRow.addon_notice_acknowledged),
+                historyFacts: projectLearnerHistoryFacts(current.acceptedTurns)
               }
             : 'conflict'
         }
@@ -1184,7 +1245,8 @@ export function createPostgresSessionStore(
           const noticeRow = notice.rows[0]
           return {
             ...committed,
-            addonSpendNotice: noticeRow?.addon_tokens_used === true && noticeRow.addon_notice_acknowledged !== true
+            addonSpendNotice: noticeRow?.addon_tokens_used === true && noticeRow.addon_notice_acknowledged !== true,
+            historyFacts: projectLearnerHistoryFacts([...current.acceptedTurns, turn])
           }
         }
         if (committed.status === 'terminal') return 'not_ready'
@@ -1307,7 +1369,7 @@ export function createPostgresSessionStore(
           updatedAt: row.updated_at.toISOString()
         }
       } finally {
-        await releaseSessionMutationLock(patientStateStore, sessionId, lockToken, 'assessment_submission')
+        await releaseSessionMutationLock(patientStateStore, sessionId, lockToken, 'assessment_draft')
       }
     },
 
@@ -1579,11 +1641,6 @@ export function createPostgresSessionStore(
         if (result === 'missing_state') return 'state_unavailable'
         if (result === 'conflict') return 'phase_conflict'
 
-        await pool.query(
-          `DELETE FROM app_assessment_drafts
-           WHERE session_id = $1 AND tenant_id = $2 AND subject_id = $3`,
-          [sessionId, principal.tenantId, principal.subjectId]
-        )
         return { sessionId, status: 'cancelled' }
       } finally {
         await releaseSessionMutationLock(patientStateStore, sessionId, lockToken, 'session_cancellation')
@@ -1703,6 +1760,7 @@ export function createPostgresSessionStore(
           phase: null,
           currentTurnSequence: 0,
           transcript: [],
+          historyFacts: [],
           localUtterances: [],
           assessmentDraft: null,
           assessment: null
@@ -1757,6 +1815,7 @@ export function createPostgresSessionStore(
           learnerMessage: turn.learnerMessage,
           patientResponse: turn.patientResponse
         })),
+        historyFacts: projectLearnerHistoryFacts(live.acceptedTurns),
         localUtterances: localUtterancesQuery.rows.map((utterance) => LocalTranscriptUtteranceSchema.parse({
           utteranceId: utterance.utterance_id,
           ordinal: Number(utterance.ordinal),
@@ -1841,7 +1900,10 @@ export function createPostgresSessionStore(
         status: SessionStatus
         created_at: Date
         updated_at: Date
+        prompt_version: string
+        model_version: string
         schema_version: number
+        policy_version: string
         profile_digest: string | null
         profile_json: unknown | null
         presentation_settings_json: unknown | null
@@ -1850,7 +1912,8 @@ export function createPostgresSessionStore(
         scenario_provider: 'openai' | 'anthropic'
       }>(
         `SELECT s.session_id, s.patient_profile_id, s.status, s.created_at, s.updated_at,
-                s.schema_version, p.profile_digest, p.profile_json,
+                s.prompt_version, s.model_version, s.schema_version, s.policy_version,
+                p.profile_digest, p.profile_json,
                 p.presentation_settings_json, p.presentation_settings_digest, p.provider_conversation_id,
                 p.scenario_provider
          FROM app_sessions s
@@ -1863,11 +1926,20 @@ export function createPostgresSessionStore(
       if (!session || !session.patient_profile_id || !session.profile_json || !session.profile_digest ||
           (session.scenario_provider === 'openai' && !session.provider_conversation_id) ||
           (session.scenario_provider === 'anthropic' && session.provider_conversation_id !== null)) return
-      if (session.schema_version !== PATIENT_SCENARIO_SCHEMA_VERSION) {
+      if (!isSupportedPatientScenarioSchemaVersion(session.schema_version)) {
         throw new Error(`Stored patient scenario schema version ${session.schema_version} is unsupported`)
       }
 
-      const profile = PatientScenarioProfileSchema.parse(session.profile_json)
+      const versions = toVersionPins(session)
+      if (
+        !SUPPORTED_PATIENT_SCENARIO_PROMPT_VERSIONS.includes(versions.promptVersion as typeof SUPPORTED_PATIENT_SCENARIO_PROMPT_VERSIONS[number]) ||
+        versions.policyVersion !== PATIENT_SCENARIO_POLICY_VERSION ||
+        !isPatientScenarioSchemaVersionCompatible(versions.promptVersion, versions.schemaVersion)
+      ) {
+        throw new Error('Stored patient scenario version pins are incompatible')
+      }
+
+      const profile = parsePatientScenarioProfileForPrompt(versions.promptVersion, session.profile_json)
       const profileDigest = createHash('sha256').update(canonicalJsonStringify(profile)).digest('hex')
       if (profileDigest !== session.profile_digest) {
         throw new Error('Stored patient scenario digest does not match its profile during Redis recovery')

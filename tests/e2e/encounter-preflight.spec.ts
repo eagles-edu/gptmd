@@ -156,6 +156,23 @@ test('resumes a saved encounter and sends the next turn through its existing ses
   expect(submittedTurns).toHaveLength(1)
   expect(submittedTurns[0]?.pathname).toBe(`/api/sessions/${sessionId}/turns`)
   expect(submittedTurns[0]?.body).toMatchObject({ text: 'Does anything make the pain worse?', modality: 'typed' })
+
+  const encounterMarkers = [
+    sessionId, 'Ari Nguyen', 'Pelvic pain', 'When did the pain start?', 'It began yesterday afternoon.',
+    'Could you repeat that?', 'Does anything make the pain worse?', 'It feels like a dull ache.'
+  ]
+  const browserStorageContainsEncounterData = await page.evaluate((markers) => {
+    const values = [localStorage, sessionStorage].flatMap((storage) =>
+      Array.from({ length: storage.length }, (_, index) => {
+        const key = storage.key(index) ?? ''
+        return `${key}\n${storage.getItem(key) ?? ''}`
+      }))
+    return values.some((value) => markers.some((marker) => value.includes(marker)))
+  }, encounterMarkers)
+  const cookieStorageContainsEncounterData = (await page.context().cookies(preflightOrigin))
+    .some((cookie) => encounterMarkers.some((marker) => `${cookie.name}\n${cookie.value}`.includes(marker)))
+  expect(browserStorageContainsEncounterData).toBe(false)
+  expect(cookieStorageContainsEncounterData).toBe(false)
 })
 
 test('transient setup retry reuses the same owned session and idempotency key', async ({ page }) => {
@@ -388,6 +405,287 @@ test('preflight explains voice privacy and lets the learner choose transcript or
   expect(consoleErrors).toEqual([])
 })
 
+test('microphone denial and missing-device errors preserve transcript access', async ({ page }) => {
+  const sessionId = 'm'.repeat(43)
+  await page.addInitScript(() => {
+    let requestCount = 0
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: {
+      getUserMedia: async () => {
+        requestCount += 1
+        ;(window as Window & { __permissionTestRequestCount?: number }).__permissionTestRequestCount = requestCount
+        if (requestCount === 3 || requestCount === 5) {
+          throw new DOMException('Permission denied', 'NotAllowedError')
+        }
+        if (requestCount === 1) {
+          throw new DOMException('Requested device not found', 'NotFoundError')
+        }
+        if (requestCount === 2) {
+          throw new DOMException('Could not start audio source', 'NotReadableError')
+        }
+        const track = { stop: () => { track.stopped = true }, stopped: false }
+        ;(window as Window & { __permissionTestTracks?: typeof track[] }).__permissionTestTracks ??= []
+        ;(window as Window & { __permissionTestTracks?: typeof track[] }).__permissionTestTracks?.push(track)
+        return { getTracks: () => [track], getAudioTracks: () => [track] }
+      }
+    } })
+  })
+  await page.route('**/api/account/tenants', (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ memberships: [{ tenantId: 'tenant-test', role: 'learner', sessionsEnabled: true, responsesEnabled: true, audioTranscriptionAvailable: true }] })
+  }))
+  await page.route('**/api/sessions', (route) => route.fulfill({
+    status: 201,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      sessionId, status: 'initializing', createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-01T00:00:00.000Z',
+      versions: { promptVersion: 'patient-scenario-prompt-v20', modelVersion: 'gpt-6-luna', schemaVersion: 8, policyVersion: 'patient-scenario-policy-v3' }
+    })
+  }))
+  await page.route(`**/api/sessions/${sessionId}/setup`, (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      sessionId, status: 'ready', createdAt: '2026-10-01T00:01:00.000Z',
+      patient: { fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average', reasonForVisit: 'Pelvic pain', vitalSigns: TEST_LEARNER_CHART_VITAL_SIGNS },
+      versions: { promptVersion: 'patient-scenario-prompt-v20', modelVersion: 'gpt-6-luna', schemaVersion: 8, policyVersion: 'patient-scenario-policy-v3' },
+      readiness: { profile: true, redis: true, conversation: true }
+    })
+  }))
+  await page.context().addCookies([{
+    name: 'sb-localhost-auth-token', value: makeAuthCookie(), url: preflightOrigin, sameSite: 'Lax'
+  }])
+  await page.goto('/encounter')
+  const dialog = page.getByRole('dialog', { name: 'Before you begin' })
+  await dialog.getByRole('radio', { name: /Voice conversation/ }).check()
+  await dialog.getByRole('checkbox', { name: /use fictional details only/i }).check()
+  await dialog.getByRole('checkbox', { name: /send my microphone audio to OpenAI/i }).check()
+  const continueWithVoice = dialog.getByRole('button', { name: 'Continue with voice' })
+  await dialog.getByRole('button', { name: 'Allow microphone access' }).click()
+  await expect(dialog.getByRole('alert')).toContainText(/no microphone was found.*choose transcript mode/i)
+  await expect(continueWithVoice).toBeDisabled()
+
+  await dialog.getByRole('button', { name: 'Allow microphone access' }).click()
+  await expect(dialog.getByRole('alert')).toContainText(/microphone could not start.*choose transcript mode/i)
+  await expect(continueWithVoice).toBeDisabled()
+
+  await dialog.getByRole('button', { name: 'Allow microphone access' }).click()
+  await expect(dialog.getByRole('alert')).toContainText(/microphone access was denied/i)
+  await expect(continueWithVoice).toBeDisabled()
+
+  await dialog.getByRole('button', { name: 'Allow microphone access' }).click()
+  await expect(continueWithVoice).toBeEnabled()
+  expect(await page.evaluate(() => (window as Window & { __permissionTestTracks?: Array<{ stopped: boolean }> }).__permissionTestTracks?.map((track) => track.stopped))).toEqual([true])
+  await continueWithVoice.click()
+  await page.getByRole('button', { name: 'Enter Room' }).click()
+  await page.getByRole('tab', { name: 'Interview' }).click()
+  await expect(page.locator('.api-error')).toContainText(/microphone access was denied.*transcript mode is available instead/i)
+  await expect(page.getByRole('textbox', { name: 'Your next question' })).toBeEnabled()
+  await page.getByRole('textbox', { name: 'Your next question' }).fill('I can continue in transcript mode.')
+  await expect(page.getByRole('button', { name: 'Send question' })).toBeEnabled()
+  expect(await page.evaluate(() => (window as Window & { __permissionTestRequestCount?: number }).__permissionTestRequestCount)).toBe(5)
+})
+
+test('Chromium loops a virtual microphone through WebRTC and auto-sends a transcript', async ({ page, browserName }) => {
+  test.skip(browserName !== 'chromium', 'This permission path uses Chromium’s virtual audio device.')
+  test.setTimeout(60_000)
+  const sessionId = 'g'.repeat(43)
+  const submittedTurns: Array<{ turnId: string; text: string; modality: string }> = []
+  let audioOffers = 0
+  const browserRequests: string[] = []
+  page.on('request', (request) => {
+    if (request.url().includes('/api/sessions/')) browserRequests.push(`${request.method()} ${request.url()}`)
+  })
+  await page.addInitScript(() => {
+    const mediaDevices = navigator.mediaDevices
+    const nativeGetUserMedia = mediaDevices.getUserMedia.bind(mediaDevices)
+    const pageWindow = window as Window & {
+      __capturedTrackGroups?: MediaStreamTrack[][]
+      __attachedMicrophoneTrack?: MediaStreamTrack
+      __rtcStages?: string[]
+    }
+    pageWindow.__rtcStages = []
+    const peerPrototype = RTCPeerConnection.prototype
+    const nativeCreateOffer = peerPrototype.createOffer
+    peerPrototype.createOffer = async function (...args) {
+      pageWindow.__rtcStages?.push('createOffer:start')
+      const offer = await nativeCreateOffer.apply(this, args)
+      pageWindow.__rtcStages?.push('createOffer:complete')
+      return offer
+    }
+    const nativeSetLocalDescription = peerPrototype.setLocalDescription
+    peerPrototype.setLocalDescription = async function (...args) {
+      pageWindow.__rtcStages?.push('setLocalDescription:start')
+      this.addEventListener('icegatheringstatechange', () => {
+        pageWindow.__rtcStages?.push(`ice:${this.iceGatheringState}`)
+      })
+      const description = await nativeSetLocalDescription.apply(this, args)
+      pageWindow.__rtcStages?.push(`setLocalDescription:complete:${this.iceGatheringState}:${Boolean(this.localDescription?.sdp)}`)
+      return description
+    }
+    const nativeSetRemoteDescription = peerPrototype.setRemoteDescription
+    peerPrototype.setRemoteDescription = async function (...args) {
+      pageWindow.__rtcStages?.push('setRemoteDescription:start')
+      const description = await nativeSetRemoteDescription.apply(this, args)
+      pageWindow.__rtcStages?.push(`setRemoteDescription:complete:${this.connectionState}`)
+      return description
+    }
+    Object.defineProperty(mediaDevices, 'getUserMedia', {
+      configurable: true,
+      value: async (constraints: MediaStreamConstraints) => {
+        const stream = await nativeGetUserMedia(constraints)
+        pageWindow.__capturedTrackGroups ??= []
+        pageWindow.__capturedTrackGroups.push(stream.getTracks())
+        pageWindow.__rtcStages?.push('getUserMedia:complete')
+        return stream
+      }
+    })
+  })
+  await page.context().grantPermissions(['microphone'], { origin: preflightOrigin })
+  await page.route('**/api/account/tenants', (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ memberships: [{
+      tenantId: 'tenant-test', role: 'learner', sessionsEnabled: true,
+      responsesEnabled: true, audioTranscriptionAvailable: true
+    }] })
+  }))
+  await page.route('**/api/sessions', (route) => route.fulfill({
+    status: 201,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      sessionId, status: 'initializing', createdAt: '2026-10-01T00:00:00.000Z', updatedAt: '2026-10-01T00:00:00.000Z',
+      versions: { promptVersion: 'patient-scenario-prompt-v13', modelVersion: 'gpt-6-luna', schemaVersion: 8, policyVersion: 'patient-scenario-policy-v3' }
+    })
+  }))
+  await page.route(`**/api/sessions/${sessionId}/setup`, (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      sessionId, status: 'ready', createdAt: '2026-10-01T00:01:00.000Z',
+      patient: {
+        fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average',
+        reasonForVisit: 'Pelvic pain', vitalSigns: TEST_LEARNER_CHART_VITAL_SIGNS
+      },
+      versions: { promptVersion: 'patient-scenario-prompt-v13', modelVersion: 'gpt-6-luna', schemaVersion: 8, policyVersion: 'patient-scenario-policy-v3' },
+      readiness: { profile: true, redis: true, conversation: true }
+    })
+  }))
+  await page.route('**/api/sessions/*/audio-transcription', async (route) => {
+    audioOffers += 1
+    const requestBody = route.request().postDataJSON() as { sdp?: string }
+    if (!requestBody.sdp) {
+      await route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: 'Offer SDP is required' }) })
+      return
+    }
+    const answerSdp = await page.evaluate(async (offerSdp) => {
+      const remotePeer = new RTCPeerConnection()
+      const pageWindow = window as Window & { __rtcStages?: string[]; __localPeer?: RTCPeerConnection }
+      pageWindow.__localPeer = remotePeer
+      remotePeer.addEventListener('track', () => pageWindow.__rtcStages?.push('remote:track'))
+      remotePeer.addEventListener('datachannel', (event) => {
+        const channel = (event as RTCDataChannelEvent).channel
+        pageWindow.__rtcStages?.push('remote:datachannel')
+        channel.addEventListener('open', () => {
+          pageWindow.__rtcStages?.push('remote:datachannel:open')
+          channel.send(JSON.stringify({
+            type: 'conversation.item.input_audio_transcription.completed',
+            transcript: 'What brought you in today?'
+          }))
+        }, { once: true })
+      })
+      await remotePeer.setRemoteDescription({ type: 'offer', sdp: offerSdp })
+      const answer = await remotePeer.createAnswer()
+      await remotePeer.setLocalDescription(answer)
+      if (remotePeer.iceGatheringState !== 'complete') {
+        await new Promise<void>((resolve, reject) => {
+          const timeout = window.setTimeout(() => reject(new Error('Local ICE gathering timed out.')), 8_000)
+          const onChange = () => {
+            if (remotePeer.iceGatheringState !== 'complete') return
+            window.clearTimeout(timeout)
+            remotePeer.removeEventListener('icegatheringstatechange', onChange)
+            resolve()
+          }
+          remotePeer.addEventListener('icegatheringstatechange', onChange)
+          onChange()
+        })
+      }
+      return remotePeer.localDescription?.sdp ?? ''
+    }, requestBody.sdp)
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ answerSdp, maxDurationSeconds: 900 })
+    })
+  })
+  await page.route('**/api/sessions/*/turns', async (route) => {
+    const turn = route.request().postDataJSON() as { turnId: string; text: string; modality: string }
+    submittedTurns.push(turn)
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ turnId: turn.turnId, text: 'I have pelvic discomfort.', historyFacts: [] })
+    })
+  })
+  await page.context().addCookies([{
+    name: 'sb-localhost-auth-token', value: makeAuthCookie(), url: preflightOrigin, sameSite: 'Lax'
+  }])
+  await page.goto('/encounter')
+
+  const dialog = page.getByRole('dialog', { name: 'Before you begin' })
+  await dialog.getByRole('radio', { name: /Voice conversation/ }).check()
+  await dialog.getByRole('checkbox', { name: /use fictional details only/i }).check()
+  await dialog.getByRole('checkbox', { name: /send my microphone audio to OpenAI/i }).check()
+  await expect(dialog.getByRole('button', { name: 'Continue with voice' })).toBeDisabled()
+  await dialog.getByRole('button', { name: 'Allow microphone access' }).click()
+
+  await expect(dialog.getByRole('status')).toContainText('Microphone access is ready')
+  await expect(dialog.getByRole('button', { name: 'Continue with voice' })).toBeEnabled()
+  const captureEvidence = await page.evaluate(async () => ({
+    permission: (await navigator.permissions.query({ name: 'microphone' as PermissionName })).state,
+    audioInputs: (await navigator.mediaDevices.enumerateDevices())
+      .filter((device) => device.kind === 'audioinput').length,
+    trackGroups: (window as Window & { __capturedTrackGroups?: MediaStreamTrack[][] }).__capturedTrackGroups
+      ?.map((group) => group.map((track) => track.readyState))
+  }))
+  expect(captureEvidence.permission).toBe('granted')
+  expect(captureEvidence.audioInputs).toBeGreaterThan(0)
+  expect(captureEvidence.trackGroups).toEqual([['ended']])
+
+  await dialog.getByRole('button', { name: 'Continue with voice' }).click()
+  await page.getByRole('button', { name: 'Enter Room' }).click()
+  await page.getByRole('tab', { name: 'Interview' }).click()
+  await expect(page.getByRole('button', { name: 'End voice conversation' })).toBeVisible()
+  await expect.poll(() => audioOffers, { timeout: 15_000 }).toBe(1)
+  await page.waitForFunction(() => {
+    const stages = (window as Window & { __rtcStages?: string[] }).__rtcStages ?? []
+    return stages.includes('remote:track') && stages.includes('remote:datachannel:open')
+  }, undefined, { timeout: 15_000 })
+  const activeTracks = await page.evaluate(() => ({
+    stages: (window as Window & { __rtcStages?: string[] }).__rtcStages,
+    groups: (window as Window & { __capturedTrackGroups?: MediaStreamTrack[][] }).__capturedTrackGroups
+      ?.map((group) => group.map((track) => track.readyState))
+  }))
+  expect(activeTracks.groups).toEqual([['ended'], ['live']])
+  expect(activeTracks.stages).toContain('getUserMedia:complete')
+  expect(activeTracks.stages).toContain('createOffer:complete')
+  expect(activeTracks.stages).toContain('ice:complete')
+  expect(activeTracks.stages).toContain('remote:track')
+  expect(activeTracks.stages).toContain('remote:datachannel:open')
+  expect(browserRequests.some((request) => request.includes('/audio-transcription'))).toBe(true)
+  await expect(page.locator('.voice-listening-indicator')).toContainText(/Listening/i)
+  await expect.poll(() => page.getByRole('status').allTextContents()).toContain('Green light · your turn; questions send after seven seconds of silence')
+  await expect.poll(() => submittedTurns.length, { timeout: 15_000 }).toBe(1)
+  expect(submittedTurns[0]).toMatchObject({ text: 'What brought you in today?', modality: 'realtime_transcription' })
+  await expect(page.locator('.message-patient').last()).toContainText('I have pelvic discomfort.')
+  await page.getByRole('button', { name: 'End voice conversation' }).click()
+  const stoppedTracks = await page.evaluate(() => ({
+    groups: (window as Window & { __capturedTrackGroups?: MediaStreamTrack[][] }).__capturedTrackGroups
+      ?.map((group) => group.map((track) => track.readyState))
+  }))
+  expect(stoppedTracks.groups).toEqual([['ended'], ['ended']])
+})
+
 test('voice turns auto-send after seven seconds, confirm spoken phase changes, and render written replies as notes', async ({ page }) => {
   // This covers several timed voice turns plus a mobile WebKit full-page screenshot.
   test.setTimeout(60_000)
@@ -405,6 +703,11 @@ test('voice turns auto-send after seven seconds, confirm spoken phase changes, a
   const submittedTurns: Array<{ turnId: string; text: string; modality: string }> = []
   const savedLocalUtterances: Array<{ utteranceId: string; kind: string; speaker: string; content: string }> = []
   let assessmentTransitions = 0
+  let restoreSavedEncounter = false
+  let holdNextTurnResponse = false
+  let releaseHeldTurnResponse: (() => void) | undefined
+  let markTurnResponsePaused: (() => void) | undefined
+  const turnResponsePaused = new Promise<void>((resolve) => { markTurnResponsePaused = resolve })
   await page.clock.install()
   await page.addInitScript(() => {
     const pageWindow = window as Window & {
@@ -527,6 +830,59 @@ test('voice turns auto-send after seven seconds, confirm spoken phase changes, a
   await page.route('**/api/account/tenants', (route) => route.fulfill({
     status: 200, contentType: 'application/json', body: JSON.stringify({ memberships: [{ tenantId: 'tenant-test', role: 'learner', sessionsEnabled: true, responsesEnabled: true, audioTranscriptionAvailable: true }] })
   }))
+  await page.route('**/api/encounters/current', (route) => {
+    if (!restoreSavedEncounter) {
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ encounter: null }) })
+    }
+    const latestTurn = submittedTurns[0]
+    const localUtterances = savedLocalUtterances.map((utterance, index) => ({
+      ...utterance,
+      ordinal: index + 1,
+      sequence: 1,
+      phase: 'history',
+      modality: utterance.speaker === 'patient' ? 'text' : 'realtime_transcription',
+      occurredAt: '2026-10-01T00:05:00.000Z'
+    }))
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ encounter: {
+        sessionId,
+        status: 'active',
+        createdAt: '2026-10-01T00:00:00.000Z',
+        updatedAt: '2026-10-01T00:05:00.000Z',
+        addonSpendNotice: false,
+        versions: sessionResponse.versions,
+        patient: {
+          fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average', reasonForVisit: 'Pelvic pain',
+          presentationSettings: {
+            variantKey: '3039-average', settingsRevision: 7, voiceProfileId: 'voice-3039-average',
+            provider: 'browser-speech-synthesis', voiceId: 'preferred-voice', locale: 'en-US',
+            rate: 0.8, pitch: 1.2, volume: 0.6, fallbackVoiceId: 'fallback-voice'
+          },
+          vitalSigns: TEST_LEARNER_CHART_VITAL_SIGNS
+        },
+        phase: 'history',
+        currentTurnSequence: 1,
+        transcript: latestTurn ? [{
+          turnId: latestTurn.turnId,
+          sequence: 1,
+          acceptedAt: '2026-10-01T00:04:00.000Z',
+          phase: 'history',
+          learnerModality: 'realtime_transcription',
+          learnerMessage: 'When did the pain begin?',
+          patientResponse: 'Since yesterday.'
+        }] : [],
+        historyFacts: [],
+        localUtterances,
+        assessmentDraft: null,
+        assessment: null
+      } })
+    })
+  })
+  await page.route(`**/api/sessions/${sessionId}/audio-recording/consent`, (route) => route.fulfill({
+    status: 200, contentType: 'application/json', body: JSON.stringify({ consented: false })
+  }))
   await page.route('**/api/sessions', (route) => route.fulfill({
     status: 201, contentType: 'application/json', body: JSON.stringify(sessionResponse)
   }))
@@ -567,7 +923,23 @@ test('voice turns auto-send after seven seconds, confirm spoken phase changes, a
   })
   await page.route('**/api/sessions/*/turns', async (route) => {
     submittedTurns.push(route.request().postDataJSON() as { turnId: string; text: string; modality: string })
-    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ turnId: submittedTurns.at(-1)?.turnId, text: 'Since yesterday.' }) })
+    const turnId = submittedTurns.at(-1)?.turnId ?? 'turn-unknown'
+    if (holdNextTurnResponse) {
+      holdNextTurnResponse = false
+      markTurnResponsePaused?.()
+      await new Promise<void>((resolve) => { releaseHeldTurnResponse = resolve })
+    }
+    await route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({
+        turnId, text: 'Since yesterday.',
+        historyFacts: [{
+          factId: 'fact-medical-history', turnId, turnSequence: submittedTurns.length,
+          field: 'medicalHistory', section: 'Medical, gynecologic, medication, and allergy history',
+          value: 'Asthma', painEpisodeId: null
+        }]
+      })
+    })
   })
   await page.route('**/api/sessions/*/assessment-phase', async (route) => {
     assessmentTransitions += 1
@@ -629,12 +1001,22 @@ test('voice turns auto-send after seven seconds, confirm spoken phase changes, a
   await page.clock.fastForward(1_000)
   const audioCommitEvents = await page.evaluate(() => (window as Window & { __realtimeClientEvents?: string[] }).__realtimeClientEvents ?? [])
   expect(audioCommitEvents.map((event) => JSON.parse(event))).toContainEqual({ type: 'input_audio_buffer.commit' })
+  holdNextTurnResponse = true
   await page.evaluate(() => (window as Window & { __emitFinalTranscript: (transcript: string) => void }).__emitFinalTranscript('When did the pain begin?'))
 
   await page.clock.fastForward(7_000)
   await expect.poll(() => submittedTurns.length).toBe(1)
+  await turnResponsePaused
+  await expect.poll(() => page.evaluate(() => (window as Window & { __mockMicrophoneTrack?: { enabled: boolean } }).__mockMicrophoneTrack?.enabled)).toBe(false)
+  releaseHeldTurnResponse?.()
   await expect(page.getByText('When did the pain begin?')).toBeVisible()
   await expect(page.getByText('Since yesterday.')).toBeVisible()
+  const historyReview = page.getByTestId('history-review')
+  await expect(historyReview.locator('summary')).toContainText('1 disclosed item')
+  await historyReview.locator('summary').click()
+  await expect(historyReview).toContainText('Medical, gynecologic, medication, and allergy history')
+  await expect(historyReview).toContainText('Medical History')
+  await expect(historyReview).toContainText('Asthma')
   const learnerTranscriptRow = page.locator('.message-doctor').filter({ hasText: 'When did the pain begin?' })
   const patientTranscriptRow = page.locator('.message-patient').filter({ hasText: 'Since yesterday.' })
   const timestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
@@ -684,8 +1066,35 @@ test('voice turns auto-send after seven seconds, confirm spoken phase changes, a
   ])
   expect(submittedTurns).toHaveLength(1)
   await expect(page.locator('.status-row [role="status"]')).toContainText(/patient speaking.*wait for the green light/i)
+  for (let repeatNumber = 0; repeatNumber < 3; repeatNumber += 1) {
+    await page.evaluate(() => (window as Window & { __finishSpeech?: () => void }).__finishSpeech?.())
+    await page.clock.fastForward(350)
+    await page.evaluate(() => (window as Window & { __emitFinalTranscript: (transcript: string) => void }).__emitFinalTranscript('Excuse me. Repeat that please.'))
+    await page.clock.fastForward(7_000)
+    await expect.poll(() => page.evaluate(() => (window as Window & { __synthesizedReplies?: string[] }).__synthesizedReplies)).toHaveLength(repeatNumber + 3)
+  }
   await page.evaluate(() => (window as Window & { __finishSpeech?: () => void }).__finishSpeech?.())
   await page.clock.fastForward(350)
+  await expect.poll(() => savedLocalUtterances.length).toBe(8)
+  await page.getByRole('button', { name: 'End voice conversation' }).click()
+  restoreSavedEncounter = true
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.getByRole('dialog', { name: 'A visit is in progress' }).getByRole('button', { name: 'Resume visit' }).click()
+  const resumePreflight = page.getByRole('dialog', { name: 'Before you begin' })
+  await resumePreflight.getByRole('radio', { name: /Voice conversation/ }).check()
+  await resumePreflight.getByRole('checkbox', { name: /use fictional details only/i }).check()
+  await resumePreflight.getByRole('checkbox', { name: /send my microphone audio to OpenAI/i }).check()
+  await resumePreflight.getByRole('button', { name: 'Allow microphone access' }).click()
+  await resumePreflight.getByRole('button', { name: 'Continue with voice' }).click()
+  await page.getByRole('button', { name: 'Enter Room' }).click()
+  await page.getByRole('tab', { name: 'Interview' }).click()
+  await expect(page.getByRole('button', { name: 'End voice conversation' })).toBeVisible()
+  await expect(page.locator('.status-row [role="status"]')).toContainText(/green light.*your turn/i)
+  await page.evaluate(() => (window as Window & { __emitFinalTranscript: (transcript: string) => void }).__emitFinalTranscript('Excuse me. Repeat that please.'))
+  await page.clock.fastForward(7_000)
+  await expect(page.locator('.speech-message')).toContainText(/repeated that reply four times.*speak louder.*spell it.*write it down/i)
+  await expect(turnLed).toHaveClass(/status-listening/)
+  await expect.poll(() => page.evaluate(() => (window as Window & { __synthesizedReplies?: string[] }).__synthesizedReplies ?? [])).toEqual([])
   await page.evaluate(() => (window as Window & { __emitFinalTranscript: (transcript: string) => void }).__emitFinalTranscript('Excuse me. Please write that down.'))
   await page.clock.fastForward(7_000)
   await expect.poll(() => submittedTurns.length).toBe(2)
@@ -741,8 +1150,11 @@ test('voice turns auto-send after seven seconds, confirm spoken phase changes, a
   await expect(page.getByLabel('Summary')).toBeVisible()
   expect(assessmentTransitions).toBe(1)
   expect(savedLocalUtterances.map(({ kind, content }) => ({ kind, content }))).toEqual([
+    ...Array.from({ length: 4 }, () => [
+      { kind: 'repair', content: 'Excuse me. Repeat that please.' },
+      { kind: 'patient_repeat', content: 'Since yesterday.' }
+    ]).flat(),
     { kind: 'repair', content: 'Excuse me. Repeat that please.' },
-    { kind: 'patient_repeat', content: 'Since yesterday.' },
     { kind: 'stop', content: 'See you next time.' },
     { kind: 'phase_transition', content: 'Could we start the written assessment now?' }
   ])

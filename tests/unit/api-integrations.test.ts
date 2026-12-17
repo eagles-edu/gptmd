@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApiApp, type ApiDependencies } from '../../services/api/src/app.js'
 import { createServiceClients, realtimeTranscriptionSessionConfig } from '../../services/api/src/clients.js'
 import type { AuthenticatedPrincipal } from '../../services/api/src/auth.ts'
-import type { GeneratedPatientScenario, PatientScenarioVersionPins } from '../../services/api/src/patient-profile.ts'
+import { PATIENT_SCENARIO_PROMPT_VERSION, PATIENT_SCENARIO_SCHEMA_VERSION, type GeneratedPatientScenario, type PatientScenarioVersionPins } from '../../services/api/src/patient-profile.ts'
 import type { ProviderUsageSample } from '../../services/api/src/session-contracts.ts'
 import type { PatientScenarioSetupResult, SessionRecord, SessionStore } from '../../services/api/src/session-store.ts'
 import type { TenantEntitlementAdminStore, TenantEntitlementPolicy } from '../../services/api/src/tenant-entitlements.ts'
@@ -22,6 +22,7 @@ import {
   TEST_PATIENT_PHYSICAL_EXAM_FINDINGS,
   TEST_PATIENT_VITAL_SIGNS
 } from '../fixtures/patient-vital-signs.ts'
+import { TEST_PATIENT_CONTEXT } from '../fixtures/patient-context.ts'
 
 const jwtSecret = 'unit-test-secret-that-is-at-least-32-bytes-long'
 
@@ -41,15 +42,16 @@ function makeToken(overrides: Record<string, unknown> = {}): string {
 }
 
 const authHeaders = () => ({ authorization: `Bearer ${makeToken()}`, 'content-type': 'application/json' })
+const sessionCreateHeaders = (idempotencyKey: string) => ({ ...authHeaders(), 'idempotency-key': idempotencyKey })
 function deferred<T>() {
   let resolve!: (value: T) => void
   const promise = new Promise<T>((done) => { resolve = done })
   return { promise, resolve }
 }
 const sessionVersions: PatientScenarioVersionPins = {
-  promptVersion: 'patient-scenario-prompt-v15',
+  promptVersion: PATIENT_SCENARIO_PROMPT_VERSION,
   modelVersion: 'gpt-6-luna',
-  schemaVersion: 8,
+  schemaVersion: PATIENT_SCENARIO_SCHEMA_VERSION,
   policyVersion: 'patient-scenario-policy-v3'
 }
 
@@ -1833,12 +1835,14 @@ describe('GPTMD API integrations', () => {
 
       const selected = await fetch(`${baseUrl}/api/sessions`, {
         method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'x-gptmd-tenant-id': 'tenant-b' }
+        headers: { ...sessionCreateHeaders('session-create-tenant-select-01'), authorization: `Bearer ${token}`, 'x-gptmd-tenant-id': 'tenant-b' }
       })
       expect(selected.status).toBe(201)
       expect(sessionStore.createSession).toHaveBeenCalledWith(
         { subjectId: 'learner-1', tenantId: 'tenant-b', role: 'learner' },
-        sessionVersions
+        sessionVersions,
+        'session-create-tenant-select-01',
+        undefined
       )
 
       const unlisted = await fetch(`${baseUrl}/api/sessions`, {
@@ -1862,14 +1866,17 @@ describe('GPTMD API integrations', () => {
         method: 'POST',
         headers: {
           authorization: `Bearer ${makeToken({ tenant_id: undefined })}`,
-          origin: 'https://gptmd.example.test'
+          origin: 'https://gptmd.example.test',
+          'idempotency-key': 'session-create-origin-allowed-01'
         }
       })
       expect(response.status).toBe(201)
       expect(response.headers.get('access-control-allow-origin')).toBe('https://gptmd.example.test')
       expect(sessionStore.createSession).toHaveBeenCalledWith(
         { subjectId: 'learner-1', tenantId: 'tenant-only', role: 'learner' },
-        sessionVersions
+        sessionVersions,
+        'session-create-origin-allowed-01',
+        undefined
       )
 
       const allowed = await fetch(`${baseUrl}/api/sessions`, {
@@ -1877,7 +1884,7 @@ describe('GPTMD API integrations', () => {
         headers: {
           origin: 'https://gptmd.example.test',
           'access-control-request-method': 'POST',
-          'access-control-request-headers': 'authorization,x-gptmd-tenant-id'
+          'access-control-request-headers': 'authorization,idempotency-key,x-gptmd-tenant-id'
         }
       })
       expect(allowed.status).toBe(204)
@@ -1946,14 +1953,17 @@ describe('GPTMD API integrations', () => {
     const sessionStore = createSessionStore()
     const dependencies = createDependencies({ sessionStore })
     await withApi(dependencies, async (baseUrl) => {
-      const created = await fetch(`${baseUrl}/api/sessions`, { method: 'POST', headers: authHeaders() })
+      const createKey = 'session-create-key-0001'
+      const created = await fetch(`${baseUrl}/api/sessions`, { method: 'POST', headers: sessionCreateHeaders(createKey) })
       const body = await created.json()
       expect(created.status).toBe(201)
       expect(body.sessionId).toMatch(/^[A-Za-z0-9_-]{43}$/)
       expect(body.sessionId).not.toContain('learner')
       expect(sessionStore.createSession).toHaveBeenCalledWith(
         { subjectId: 'learner-1', tenantId: 'tenant-a', role: 'learner' },
-        sessionVersions
+        sessionVersions,
+        createKey,
+        undefined
       )
 
       const visible = await fetch(`${baseUrl}/api/sessions/${body.sessionId}`, { headers: authHeaders() })
@@ -1967,6 +1977,20 @@ describe('GPTMD API integrations', () => {
         headers: { authorization: `Bearer ${makeToken({ tenant_id: 'tenant-b' })}` }
       })
       expect(otherTenant.status).toBe(404)
+    })
+  })
+
+  it('requires a printable idempotency key for session creation before calling the store', async () => {
+    const sessionStore = createSessionStore()
+    await withApi(createDependencies({ sessionStore }), async (baseUrl) => {
+      const missing = await fetch(`${baseUrl}/api/sessions`, { method: 'POST', headers: authHeaders() })
+      const malformed = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST', headers: sessionCreateHeaders('short')
+      })
+
+      expect(missing.status).toBe(400)
+      expect(malformed.status).toBe(400)
+      expect(sessionStore.createSession).not.toHaveBeenCalled()
     })
   })
 
@@ -1987,7 +2011,8 @@ describe('GPTMD API integrations', () => {
         })
     })
     await withApi(createDependencies({ sessionStore }), async (baseUrl) => {
-      const selection = await fetch(`${baseUrl}/api/sessions`, { method: 'POST', headers: authHeaders() })
+      const createKey = 'session-group-create-001'
+      const selection = await fetch(`${baseUrl}/api/sessions`, { method: 'POST', headers: sessionCreateHeaders(createKey) })
       expect(selection.status).toBe(409)
       expect(await selection.json()).toEqual({
         error: 'Choose one assigned budget group for this session',
@@ -1995,13 +2020,14 @@ describe('GPTMD API integrations', () => {
       })
 
       const created = await fetch(`${baseUrl}/api/sessions`, {
-        method: 'POST', headers: authHeaders(), body: JSON.stringify({ groupCode: 'gptreception' })
+        method: 'POST', headers: sessionCreateHeaders(createKey), body: JSON.stringify({ groupCode: 'gptreception' })
       })
       expect(created.status).toBe(201)
       expect((await created.json()).aiBudgetGroupCode).toBe('gptreception')
       expect(sessionStore.createSession).toHaveBeenLastCalledWith(
         { subjectId: 'learner-1', tenantId: 'tenant-a', role: 'learner' },
         sessionVersions,
+        createKey,
         'gptreception'
       )
     })
@@ -2028,13 +2054,7 @@ describe('GPTMD API integrations', () => {
         patientBeliefs: [],
         supportedExamFindings: [],
         supportedTestResults: [],
-        persona: {
-          mood: 'concerned',
-          maturity: 'adult',
-          verbosity: 'moderate',
-          educationLevel: 'college',
-          willingnessToDisclose: 'gradual'
-        }
+        patientContext: TEST_PATIENT_CONTEXT
       },
       usage: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 50, totalTokens: 150, durationMs: 620 },
       abandonedConversationIds: []
@@ -2151,7 +2171,8 @@ describe('GPTMD API integrations', () => {
     const dependencies = createDependencies({ sessionStore, generatePatientScenario, patientVariantSettingsStore })
 
     await withApi(dependencies, async (baseUrl) => {
-      const created = await fetch(`${baseUrl}/api/sessions`, { method: 'POST', headers: authHeaders() })
+      const createKey = 'session-create-setup-version-01'
+      const created = await fetch(`${baseUrl}/api/sessions`, { method: 'POST', headers: sessionCreateHeaders(createKey) })
       expect(created.status).toBe(201)
       expect(await created.json()).toMatchObject({ sessionId, versions: sessionVersions })
 
@@ -2180,11 +2201,8 @@ describe('GPTMD API integrations', () => {
         voiceProfileId: 'voice-3039-average', voiceId: 'voice-3039-average',
         fallbackVoiceId: 'fallback-3039-average'
       })
-      expect(generatedWithSettings?.profile.persona).toEqual({
-        mood: 'mood-3039-average', maturity: 'maturity-3039-average',
-        verbosity: 'verbosity-3039-average', educationLevel: 'education-3039-average',
-        willingnessToDisclose: 'disclosure-3039-average'
-      })
+      expect(generatedWithSettings?.profile).toHaveProperty('patientContext', TEST_PATIENT_CONTEXT)
+      expect(generatedWithSettings?.profile).not.toHaveProperty('persona')
       expect(patientVariantSettingsStore.getSettings).toHaveBeenCalledWith('tenant-a')
       expect(JSON.stringify(firstBody)).not.toContain('conv_internal_only')
       expect(JSON.stringify(firstBody)).not.toContain('resp_internal_only')
@@ -2212,7 +2230,9 @@ describe('GPTMD API integrations', () => {
     })
     const dependencies = createDependencies({ sessionStore })
     await withApi(dependencies, async (baseUrl) => {
-      const session = await fetch(`${baseUrl}/api/sessions`, { method: 'POST', headers: authHeaders() })
+      const session = await fetch(`${baseUrl}/api/sessions`, {
+        method: 'POST', headers: sessionCreateHeaders('session-create-entitlement-01')
+      })
       expect(session.status).toBe(403)
     })
   })
@@ -2255,7 +2275,7 @@ describe('GPTMD API integrations', () => {
       })
 
       expect(response.status).toBe(200)
-      expect(await response.json()).toEqual({ turnId, text: 'I feel pain on my left side.' })
+      expect(await response.json()).toEqual({ turnId, text: 'I feel pain on my left side.', historyFacts: [] })
       expect(response.headers.get('server-timing')).toMatch(
         /^interactive_capacity_wait;dur=\d+\.\d{3}, session_lock_attempt;dur=2\.500, redis_turn_state_event_commit;dur=3\.750, responses_first_token;dur=12\.000, responses_completion;dur=24\.000$/
       )

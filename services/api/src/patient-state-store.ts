@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { PatientSetupProjectionSchema, type PatientSetupProjection } from './patient-setup.ts'
 import {
-  PATIENT_SCENARIO_SCHEMA_VERSION,
+  PatientScenarioSchemaVersionSchema,
   PatientScenarioProfileSchema,
   type PatientScenarioProfile
 } from './patient-profile.ts'
@@ -39,7 +39,7 @@ export type ReadyPatientState = {
   conversationId: string | null
   provider: 'openai' | 'anthropic'
   profileDigest: string
-  schemaVersion: typeof PATIENT_SCENARIO_SCHEMA_VERSION
+  schemaVersion: z.infer<typeof PatientScenarioSchemaVersionSchema>
 }
 
 export type LivePatientState = ReadyPatientState & {
@@ -93,7 +93,7 @@ const LivePatientStateSchema = z.object({
   conversationId: z.string().min(1).nullable(),
   provider: z.enum(['openai', 'anthropic']).default('openai'),
   profileDigest: z.string().regex(/^[a-f0-9]{64}$/),
-  schemaVersion: z.literal(PATIENT_SCENARIO_SCHEMA_VERSION),
+  schemaVersion: PatientScenarioSchemaVersionSchema,
   state: SessionStateSchema,
   acceptedTurns: z.array(SessionTurnSchema),
   assessment: AssessmentSubmissionSchema.nullable(),

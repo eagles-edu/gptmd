@@ -71,6 +71,37 @@
     "dnaStudies",
     "miscellaneousDetailsNos"
   ],
+  "wholePersonContext": {
+    "fields": [
+      "developmentalLifeExperience",
+      "educationHistory",
+      "healthLiteracy",
+      "culturalReligiousLanguage",
+      "relationalFamily",
+      "socialResources",
+      "priorCare",
+      "currentHealth",
+      "traumaAfterEffects",
+      "moodAffect",
+      "communicationStyle",
+      "socialInteraction",
+      "psychosocialPatterns",
+      "identityAndSelfDescription",
+      "demeanor",
+      "functionalImpact"
+    ],
+    "disclosureContextFields": [
+      "privacy",
+      "fear",
+      "trust",
+      "stigma",
+      "powerDynamics",
+      "relationshipContext",
+      "perceivedSafety",
+      "responseToSensitiveApproach"
+    ],
+    "currentCanonRule": "Every history and context field is authored in the current private canon. Use known with individualized detail, basis, and interview relevance; use not_applicable only when the dimension truly does not apply. Unknown is invalid. The learner still has to elicit private facts."
+  },
   "painEpisodePolicy": {
     "maximumInstances": 2,
     "identityFields": ["pain-1", "pain-2"],

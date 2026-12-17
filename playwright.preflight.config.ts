@@ -34,7 +34,12 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium-preflight',
-      use: { ...devices['Desktop Chrome'] }
+      use: {
+        ...devices['Desktop Chrome'],
+        launchOptions: {
+          args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream']
+        }
+      }
     },
     {
       name: 'firefox-preflight',

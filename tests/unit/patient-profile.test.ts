@@ -3,16 +3,496 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import {
   clearPatientSetupConversation,
+  buildPatientScenarioPrompt,
   deletePatientSetupConversation,
   generatePatientScenario,
+  hasCompletePatientContext,
+  isPatientScenarioSchemaVersionCompatible,
+  matchesSexualAbuseHistoryScenarioMix,
+  scenarioIncludesSexualAbuseHistory,
+  patientScenarioOutputSchema,
+  patientScenarioUsesPreEncounterProvenance,
+  patientScenarioUsesStructuredPatientContext,
+  PatientScenarioProfileSchema,
+  CurrentPatientScenarioProfileSchema,
+  PreviousCurrentPatientScenarioProfileSchema,
+  PreviousStructuredPatientScenarioProfileSchema,
+  PatientScenarioValidationError,
   PatientScenarioProviderError,
-  PATIENT_PROFILE_FIELDS
+  PATIENT_PROFILE_FIELDS,
+  PATIENT_HISTORY_FIELDS,
+  PATIENT_CONTEXT_FIELDS,
+  PATIENT_DISCLOSURE_CONTEXT_FIELDS,
+  OBSTETRIC_COUNT_FIELDS,
+  CompletePatientScenarioProfileSchema,
+  PATIENT_SCENARIO_PROMPT_VERSION
 } from '../../services/api/src/patient-profile.ts'
 import { createMockResponsesStream } from './helpers/openai-response-stream.ts'
 import { ProviderTokenBudgetExceeded } from '../../services/api/src/provider-token-reservations.ts'
 import { TEST_PATIENT_PHYSICAL_EXAM_FINDINGS, TEST_PATIENT_VITAL_SIGNS } from '../fixtures/patient-vital-signs.ts'
+import { TEST_PATIENT_CONTEXT } from '../fixtures/patient-context.ts'
+
+function sexualAbuseHistoryForSeed(seed: string) {
+  return scenarioIncludesSexualAbuseHistory(seed)
+    ? { field: 'sexualAbuseHistory', status: 'known', value: 'A patient-reported prior history; current effects are not assumed.' }
+    : { field: 'sexualAbuseHistory', status: 'negative', value: 'No history of sexual abuse.' }
+}
+
+function completeScenarioProfileForSeed(seed: string) {
+  const countFields = new Set<string>(OBSTETRIC_COUNT_FIELDS)
+  const history = PATIENT_HISTORY_FIELDS.map((field) => {
+    if (field === 'sexualAbuseHistory') return sexualAbuseHistoryForSeed(seed)
+    if (countFields.has(field)) return { field, status: 'negative', value: 0 }
+    return { field, status: 'known', value: `Individually authored test detail for ${field}.` }
+  })
+  const contextRecord = (field: string) => ({
+    state: 'known',
+    detail: `Individually authored test context for ${field}.`,
+    basis: 'established_scenario_fact',
+    interviewRelevance: `This test context describes ${field} without demographic inference.`
+  })
+  const patientContext = {
+    ...Object.fromEntries(PATIENT_CONTEXT_FIELDS
+      .filter((field) => field !== 'disclosureContext')
+      .map((field) => [field, contextRecord(field)])),
+    disclosureContext: Object.fromEntries(
+      PATIENT_DISCLOSURE_CONTEXT_FIELDS.map((field) => [field, contextRecord(`disclosureContext.${field}`)])
+    )
+  }
+  return {
+    fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average',
+    reasonForVisit: 'Pelvic pain', diagnosis: 'Endometriosis', painHistoryStatus: 'absent', painEpisodes: [],
+    history, vitalSigns: TEST_PATIENT_VITAL_SIGNS,
+    physicalExamFindings: TEST_PATIENT_PHYSICAL_EXAM_FINDINGS,
+    currentPregnancyStatus: 'not_pregnant', currentMenopausalStatus: 'not_menopausal',
+    patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [], patientContext
+  }
+}
 
 describe('patient setup Conversation isolation', () => {
+  it('pins a demographic-independent one-in-four history assignment to the scenario seed', () => {
+    const seeds = Array.from({ length: 256 }, (_, index) => Buffer.alloc(32, index).toString('base64url'))
+    const selected = seeds.filter(scenarioIncludesSexualAbuseHistory)
+    expect(selected.length).toBeGreaterThan(40)
+    expect(selected.length).toBeLessThan(88)
+    expect(seeds.filter(scenarioIncludesSexualAbuseHistory)).toEqual(selected)
+
+    const selectedSeed = selected[0]!
+    const selectedPrompt = buildPatientScenarioPrompt(PATIENT_SCENARIO_PROMPT_VERSION, selectedSeed)
+    const unselectedSeed = seeds.find((seed) => !scenarioIncludesSexualAbuseHistory(seed))!
+    const unselectedPrompt = buildPatientScenarioPrompt(PATIENT_SCENARIO_PROMPT_VERSION, unselectedSeed)
+    expect(selectedPrompt.instructions).toContain('sexualAbuseHistory is assigned present')
+    expect(unselectedPrompt.instructions).toContain('sexualAbuseHistory is assigned absent')
+    expect(selectedPrompt.instructions).toContain('Apply universal awareness of the possibility of trauma in every scenario')
+    expect(selectedPrompt.instructions).toContain('effects vary by individual and may be absent')
+    expect(selectedPrompt.instructions).toContain('Do not infer maturity, life experience, education, IQ, common sense, health literacy')
+    expect(selectedPrompt.instructions).toContain('Education history is not a proxy for IQ, common sense, or health literacy')
+    expect(selectedPrompt.instructions).toContain('codependency is a pathological psychosocial pattern, not a demographic or diagnostic label')
+    expect(selectedPrompt.instructions).toContain('establishes both a focus on others’ needs or behaviors and resulting suffering or functional dysfunction')
+    expect(selectedPrompt.instructions).toContain('record the concrete impact in psychosocialPatterns and its interview relevance')
+    expect(selectedPrompt.instructions).toContain('populate every patientContext field')
+    expect(selectedPrompt.instructions).toContain('Use patientContext.currentHealth for current health and case-established functional effects')
+    expect(selectedPrompt.instructions).toContain('Use patientContext.traumaAfterEffects to record individually authored present or absent after-effects')
+    expect(selectedPrompt.instructions).toContain('Unknown is forbidden throughout the internal profile')
+    expect(selectedPrompt.instructions).toContain('Use patientContext.identityAndSelfDescription for the patient\'s own identity terms')
+    expect(selectedPrompt.instructions).toContain('Use patientContext.demeanor for the patient\'s baseline outward manner')
+    expect(selectedPrompt.instructions).toContain('Use patientContext.functionalImpact for individually established effects')
+    expect(selectedPrompt.instructions).toContain('Use observed only for behavior directly witnessed')
+    expect(selectedPrompt.instructions).toContain('No behavior in the current encounter can yet use basis observed')
+    expect(selectedPrompt.instructions).toContain('do not make it patient_reported merely by phrasing authored canon as "the patient says."')
+    expect(selectedPrompt.instructions).toContain('Use patientContext.communicationStyle to describe any scenario-supported response tendencies')
+    expect(selectedPrompt.instructions).toContain('typical answer length or elaboration (verbosity), directness/candor')
+    expect(selectedPrompt.instructions).toContain('These are descriptive tendencies, not fixed openness or willingness scores')
+    expect(selectedPrompt.instructions).toContain('established_scenario_fact for authored canon and anticipated response patterns')
+    expect(selectedPrompt.instructions).toContain('Model privacy, fear, trust, stigma, power dynamics, relationship context, perceived safety')
+    expect(selectedPrompt.instructions).toContain('Cultural details must be specific to this scenario')
+    expect(selectedPrompt.instructions).toContain('Use patientContext.socialInteraction as a separate scenario-supported preference for social engagement')
+    expect(selectedPrompt.instructions).toContain('Do not assign an introvert/extrovert label or infer social preference from verbosity')
+    expect(selectedPrompt.instructions).toContain('must never be used as a shortcut for beliefs or interview behavior')
+    expect(selectedPrompt.instructions).toContain('they may shape how a clinician can elicit the same relevant history')
+    expect(selectedPrompt.instructions).toContain('Omit the legacy persona object entirely')
+    expect(matchesSexualAbuseHistoryScenarioMix({ history: [sexualAbuseHistoryForSeed(selectedSeed)] } as never, selectedSeed)).toBe(true)
+    expect(matchesSexualAbuseHistoryScenarioMix({
+      history: [sexualAbuseHistoryForSeed(unselectedSeed)]
+    } as never, selectedSeed)).toBe(false)
+    expect(matchesSexualAbuseHistoryScenarioMix({
+      history: [sexualAbuseHistoryForSeed(selectedSeed)]
+    } as never, unselectedSeed)).toBe(false)
+    const previousStructuredPrompt = buildPatientScenarioPrompt('patient-scenario-prompt-v17', selectedSeed)
+    expect(previousStructuredPrompt.instructions).toContain('populate every patientContext field')
+    expect(previousStructuredPrompt.instructions).not.toContain('Use observed only for behavior directly witnessed')
+    const previousProvenancePrompt = buildPatientScenarioPrompt('patient-scenario-prompt-v19', selectedSeed)
+    expect(previousProvenancePrompt.instructions).toContain('Use observed only for behavior directly witnessed')
+    expect(previousProvenancePrompt.instructions).toContain('No behavior in the current encounter can yet use basis observed')
+    expect(previousProvenancePrompt.instructions).not.toContain('Use patientContext.communicationStyle to describe any scenario-supported response tendencies')
+    const previousV18Prompt = buildPatientScenarioPrompt('patient-scenario-prompt-v18', selectedSeed)
+    expect(previousV18Prompt.instructions).toContain('Use observed only for behavior directly witnessed')
+    expect(previousV18Prompt.instructions).not.toContain('No behavior in the current encounter can yet use basis observed')
+    const previousV20Prompt = buildPatientScenarioPrompt('patient-scenario-prompt-v20', selectedSeed)
+    expect(previousV20Prompt.instructions).toContain('Use patientContext.communicationStyle to describe any scenario-supported response tendencies')
+    expect(previousV20Prompt.instructions).not.toContain('Use patientContext.currentHealth')
+    expect(previousV20Prompt.instructions).toContain('Codependency may be assigned only when this scenario supports suffering or dysfunction')
+    expect(previousV20Prompt.instructions).not.toContain('codependency is a pathological psychosocial pattern')
+    const previousV21Prompt = buildPatientScenarioPrompt('patient-scenario-prompt-v21', selectedSeed)
+    expect(previousV21Prompt.instructions).toContain('Use patientContext.currentHealth')
+    expect(previousV21Prompt.instructions).toContain('Use patientContext.communicationStyle')
+    expect(previousV21Prompt.instructions).toContain('Codependency may be assigned only when this scenario supports suffering or dysfunction')
+    expect(previousV21Prompt.instructions).not.toContain('codependency is a pathological psychosocial pattern')
+    const previousV22Prompt = buildPatientScenarioPrompt('patient-scenario-prompt-v22', selectedSeed)
+    expect(previousV22Prompt.instructions).toContain('Use patientContext.communicationStyle')
+    expect(previousV22Prompt.instructions).not.toContain('Use patientContext.socialInteraction')
+    expect(previousV22Prompt.instructions).not.toContain('codependency is a pathological psychosocial pattern')
+    expect(selectedPrompt.instructions).toContain('codependency is a pathological psychosocial pattern')
+    expect(selectedPrompt.instructions).not.toContain('Codependency may be assigned only when this scenario supports suffering or dysfunction')
+    expect(patientScenarioUsesStructuredPatientContext(PATIENT_SCENARIO_PROMPT_VERSION)).toBe(true)
+    expect(patientScenarioUsesStructuredPatientContext('patient-scenario-prompt-v21')).toBe(true)
+    expect(patientScenarioUsesStructuredPatientContext('patient-scenario-prompt-v20')).toBe(true)
+    expect(patientScenarioUsesStructuredPatientContext('patient-scenario-prompt-v19')).toBe(true)
+    expect(patientScenarioUsesStructuredPatientContext('patient-scenario-prompt-v18')).toBe(true)
+    expect(patientScenarioUsesStructuredPatientContext('patient-scenario-prompt-v17')).toBe(true)
+    expect(patientScenarioUsesStructuredPatientContext('patient-scenario-prompt-v16')).toBe(false)
+    expect(patientScenarioOutputSchema(PATIENT_SCENARIO_PROMPT_VERSION))
+      .toBe(CompletePatientScenarioProfileSchema)
+    expect(patientScenarioOutputSchema('patient-scenario-prompt-v21'))
+      .toBe(PreviousCurrentPatientScenarioProfileSchema)
+    expect(patientScenarioOutputSchema('patient-scenario-prompt-v22'))
+      .toBe(PreviousCurrentPatientScenarioProfileSchema)
+    expect(patientScenarioOutputSchema('patient-scenario-prompt-v20'))
+      .toBe(PreviousStructuredPatientScenarioProfileSchema)
+    expect(patientScenarioOutputSchema('patient-scenario-prompt-v20'))
+      .toBe(patientScenarioOutputSchema('patient-scenario-prompt-v19'))
+    expect(patientScenarioOutputSchema('patient-scenario-prompt-v19'))
+      .toBe(patientScenarioOutputSchema('patient-scenario-prompt-v18'))
+    expect(patientScenarioOutputSchema('patient-scenario-prompt-v18'))
+      .toBe(patientScenarioOutputSchema('patient-scenario-prompt-v17'))
+    expect(patientScenarioOutputSchema('patient-scenario-prompt-v17'))
+      .not.toBe(patientScenarioOutputSchema('patient-scenario-prompt-v16'))
+    expect(buildPatientScenarioPrompt('patient-scenario-prompt-v16', selectedSeed).instructions)
+      .not.toContain('sexualAbuseHistory is assigned present')
+    expect(patientScenarioUsesPreEncounterProvenance(PATIENT_SCENARIO_PROMPT_VERSION)).toBe(true)
+    expect(patientScenarioUsesPreEncounterProvenance('patient-scenario-prompt-v21')).toBe(true)
+    expect(patientScenarioUsesPreEncounterProvenance('patient-scenario-prompt-v20')).toBe(true)
+    expect(patientScenarioUsesPreEncounterProvenance('patient-scenario-prompt-v19')).toBe(true)
+    expect(patientScenarioUsesPreEncounterProvenance('patient-scenario-prompt-v18')).toBe(false)
+    expect(isPatientScenarioSchemaVersionCompatible(PATIENT_SCENARIO_PROMPT_VERSION, 11)).toBe(true)
+    expect(isPatientScenarioSchemaVersionCompatible('patient-scenario-prompt-v23', 10)).toBe(true)
+    expect(isPatientScenarioSchemaVersionCompatible('patient-scenario-prompt-v22', 9)).toBe(true)
+    expect(isPatientScenarioSchemaVersionCompatible('patient-scenario-prompt-v21', 9)).toBe(true)
+    expect(isPatientScenarioSchemaVersionCompatible(PATIENT_SCENARIO_PROMPT_VERSION, 10)).toBe(false)
+    expect(isPatientScenarioSchemaVersionCompatible(PATIENT_SCENARIO_PROMPT_VERSION, 9)).toBe(false)
+    expect(isPatientScenarioSchemaVersionCompatible(PATIENT_SCENARIO_PROMPT_VERSION, 8)).toBe(false)
+    expect(isPatientScenarioSchemaVersionCompatible('patient-scenario-prompt-v21', 8)).toBe(false)
+    expect(isPatientScenarioSchemaVersionCompatible('patient-scenario-prompt-v20', 8)).toBe(true)
+    expect(isPatientScenarioSchemaVersionCompatible('patient-scenario-prompt-v20', 9)).toBe(false)
+  })
+
+  it('requires a fully authored, no-unknown canon for the current scenario version', () => {
+    const completeRecord = (detail: string) => ({
+      state: 'known', detail, basis: 'established_scenario_fact', interviewRelevance: 'Keep as stable patient-specific canon.'
+    })
+    const completeContextRecord = (record: unknown, key: string): unknown => {
+      if (Array.isArray(record)) return record.map((item, index) => completeContextRecord(item, `${key}.${index}`))
+      if (record && typeof record === 'object') {
+        const value = record as Record<string, unknown>
+        if ('state' in value) return completeRecord(`${key}: an individually authored ordinary preference or circumstance.`)
+        return Object.fromEntries(Object.entries(value).map(([childKey, child]) => [childKey, completeContextRecord(child, `${key}.${childKey}`)]))
+      }
+      return record
+    }
+    const base = {
+      fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average' as const,
+      reasonForVisit: 'Pelvic pain', diagnosis: null, painHistoryStatus: 'absent' as const, painEpisodes: [],
+      history: PATIENT_HISTORY_FIELDS.map((field) => ({
+        field, status: 'known' as const, value: `Individually authored canon for ${field}.`
+      })),
+      vitalSigns: TEST_PATIENT_VITAL_SIGNS,
+      physicalExamFindings: TEST_PATIENT_PHYSICAL_EXAM_FINDINGS,
+      currentPregnancyStatus: 'not_pregnant' as const, currentMenopausalStatus: 'not_menopausal' as const,
+      patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [],
+      patientContext: completeContextRecord({
+        ...TEST_PATIENT_CONTEXT,
+        identityAndSelfDescription: { state: 'unknown', detail: null, basis: null, interviewRelevance: null },
+        demeanor: { state: 'unknown', detail: null, basis: null, interviewRelevance: null },
+        functionalImpact: { state: 'unknown', detail: null, basis: null, interviewRelevance: null }
+      }, 'patientContext')
+    }
+    expect(CompletePatientScenarioProfileSchema.safeParse(base).success).toBe(true)
+    expect(CompletePatientScenarioProfileSchema.safeParse({
+      ...base, history: base.history.slice(1)
+    }).success).toBe(false)
+    expect(CompletePatientScenarioProfileSchema.safeParse({
+      ...base, history: base.history.map((entry) => entry.field === PATIENT_HISTORY_FIELDS[0]
+        ? { ...entry, status: 'unknown', value: null }
+        : entry)
+    }).success).toBe(false)
+    expect(CompletePatientScenarioProfileSchema.safeParse({
+      ...base, patientContext: TEST_PATIENT_CONTEXT
+    }).success).toBe(false)
+    expect(CompletePatientScenarioProfileSchema.safeParse({
+      ...base,
+      patientContext: {
+        ...(base.patientContext as Record<string, unknown>),
+        demeanor: { state: 'unknown', detail: null, basis: null, interviewRelevance: null }
+      }
+    }).success).toBe(false)
+  })
+
+  it('requires explicit patient-context provenance and keeps unknowns free of inferred details', () => {
+    const profile = {
+      fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average',
+      reasonForVisit: 'Pelvic pain', diagnosis: null, painHistoryStatus: 'absent', painEpisodes: [], history: [],
+      vitalSigns: TEST_PATIENT_VITAL_SIGNS,
+      physicalExamFindings: TEST_PATIENT_PHYSICAL_EXAM_FINDINGS,
+      currentPregnancyStatus: 'unknown', currentMenopausalStatus: 'unknown',
+      patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [],
+      patientContext: TEST_PATIENT_CONTEXT
+    }
+    const parsed = PatientScenarioProfileSchema.parse(profile)
+    expect(hasCompletePatientContext(parsed)).toBe(true)
+    expect(parsed.patientContext).toHaveProperty('currentHealth')
+    const {
+      currentHealth: _currentHealth,
+      traumaAfterEffects: _traumaAfterEffects,
+      socialInteraction: _socialInteraction,
+      ...previousContext
+    } = TEST_PATIENT_CONTEXT
+    const previousProfile = PatientScenarioProfileSchema.parse({
+      ...profile,
+      patientContext: previousContext
+    })
+    expect(hasCompletePatientContext(previousProfile)).toBe(true)
+    expect(previousProfile.patientContext).not.toHaveProperty('currentHealth')
+    const { socialInteraction: _withoutSocialInteraction, ...schema9Context } = TEST_PATIENT_CONTEXT
+    const schema9Profile = PatientScenarioProfileSchema.parse({ ...profile, patientContext: schema9Context })
+    expect(schema9Profile.patientContext).not.toHaveProperty('socialInteraction')
+    expect(() => CurrentPatientScenarioProfileSchema.parse({ ...profile, patientContext: schema9Context })).toThrow()
+    expect(() => patientScenarioOutputSchema('patient-scenario-prompt-v21').parse({
+      ...profile,
+      patientContext: previousContext
+    })).toThrow()
+    const { traumaAfterEffects: _missingTraumaAfterEffects, ...contextWithoutTraumaEffects } = TEST_PATIENT_CONTEXT
+    expect(() => patientScenarioOutputSchema('patient-scenario-prompt-v21').parse({
+      ...profile,
+      patientContext: contextWithoutTraumaEffects
+    })).toThrow()
+    expect(() => PatientScenarioProfileSchema.parse({
+      ...profile,
+      patientContext: {
+        ...TEST_PATIENT_CONTEXT,
+        moodAffect: {
+          state: 'known', detail: null, basis: null, interviewRelevance: null
+        }
+      }
+    })).toThrow()
+    expect(() => PatientScenarioProfileSchema.parse({
+      ...profile,
+      patientContext: {
+        ...TEST_PATIENT_CONTEXT,
+        disclosureContext: {
+          ...TEST_PATIENT_CONTEXT.disclosureContext,
+          fear: { state: 'unknown', detail: 'Assumed because the patient is young', basis: null, interviewRelevance: null }
+        }
+      }
+    })).toThrow()
+    const legacyProfile = { ...profile, patientContext: undefined }
+    delete (legacyProfile as Record<string, unknown>).patientContext
+    expect(hasCompletePatientContext(PatientScenarioProfileSchema.parse({
+      ...legacyProfile,
+      persona: {
+        mood: 'not established', maturity: 'not established', verbosity: 'not established',
+        educationLevel: 'not established', willingnessToDisclose: 'not established'
+      }
+    }))).toBe(false)
+  })
+
+  it('rejects duplicate history fields that could contradict the seed-pinned scenario assignment', () => {
+    const scenarioSeed = 's'.repeat(43)
+    const assignedHistory = sexualAbuseHistoryForSeed(scenarioSeed)
+    const conflictingHistory = assignedHistory.status === 'known'
+      ? { field: 'sexualAbuseHistory', status: 'negative', value: 'No history of sexual abuse.' }
+      : { field: 'sexualAbuseHistory', status: 'known', value: 'A patient-reported prior history.' }
+    expect(matchesSexualAbuseHistoryScenarioMix({
+      history: [assignedHistory, conflictingHistory]
+    } as never, scenarioSeed)).toBe(false)
+    const result = CurrentPatientScenarioProfileSchema.safeParse({
+      fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average',
+      reasonForVisit: 'Pelvic pain', diagnosis: null, painHistoryStatus: 'absent', painEpisodes: [],
+      history: [assignedHistory, conflictingHistory],
+      vitalSigns: TEST_PATIENT_VITAL_SIGNS,
+      physicalExamFindings: TEST_PATIENT_PHYSICAL_EXAM_FINDINGS,
+      currentPregnancyStatus: 'unknown', currentMenopausalStatus: 'unknown',
+      patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [],
+      patientContext: TEST_PATIENT_CONTEXT
+    })
+
+    expect(result.success).toBe(false)
+    if (result.success) throw new Error('Duplicate scenario history fields were accepted')
+    expect(result.error.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ message: 'History fields must be unique' })
+    ]))
+  })
+
+  it('rejects and cleans up a generated profile that contradicts the seed-pinned history assignment', async () => {
+    const scenarioSeed = Array.from({ length: 256 }, (_, index) => Buffer.alloc(32, index).toString('base64url'))
+      .find(scenarioIncludesSexualAbuseHistory)!
+    const incorrectProfile = {
+      fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average',
+      reasonForVisit: 'Pelvic pain', diagnosis: 'Endometriosis', painHistoryStatus: 'absent', painEpisodes: [],
+      history: [{ field: 'sexualAbuseHistory', status: 'negative', value: 'No history of sexual abuse.' }],
+      vitalSigns: TEST_PATIENT_VITAL_SIGNS,
+      physicalExamFindings: TEST_PATIENT_PHYSICAL_EXAM_FINDINGS,
+      currentPregnancyStatus: 'unknown', currentMenopausalStatus: 'unknown',
+      patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [],
+      patientContext: TEST_PATIENT_CONTEXT,
+    }
+    const { streamFactory, inputTokenCount } = createMockResponsesStream({
+      id: 'resp-wrong-history-assignment', status: 'completed', output_text: JSON.stringify(incorrectProfile)
+    })
+    const deleteConversation = vi.fn(async (id: string) => ({ id, deleted: true, object: 'conversation.deleted' }))
+    const client = {
+      conversations: {
+        create: vi.fn().mockResolvedValue({ id: 'conv-wrong-history-assignment' }),
+        delete: deleteConversation,
+        items: { list: vi.fn(async function* () {}), delete: vi.fn() }
+      },
+      responses: { inputTokens: { count: inputTokenCount }, stream: streamFactory }
+    } as unknown as OpenAI
+
+    await expect(generatePatientScenario(client, 'gpt-6-luna', {
+      scenarioSeed, maxAttempts: 1
+    })).rejects.toBeInstanceOf(PatientScenarioValidationError)
+    expect(deleteConversation).toHaveBeenCalledWith('conv-wrong-history-assignment')
+  })
+
+  it('rejects a legacy persona-only output for the current structured-context prompt', async () => {
+    const scenarioSeed = 'c'.repeat(43)
+    const { patientContext: _unusedContext, ...legacyProfileBase } = {
+      fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average',
+      reasonForVisit: 'Pelvic pain', diagnosis: null, painHistoryStatus: 'absent', painEpisodes: [],
+      history: [sexualAbuseHistoryForSeed(scenarioSeed)],
+      vitalSigns: TEST_PATIENT_VITAL_SIGNS,
+      physicalExamFindings: TEST_PATIENT_PHYSICAL_EXAM_FINDINGS,
+      currentPregnancyStatus: 'unknown', currentMenopausalStatus: 'unknown',
+      patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [],
+      patientContext: TEST_PATIENT_CONTEXT
+    }
+    const legacyProfile = {
+      ...legacyProfileBase,
+      persona: {
+        mood: 'concerned', maturity: 'adult', verbosity: 'moderate',
+        educationLevel: 'college', willingnessToDisclose: 'gradual'
+      }
+    }
+    const { streamFactory, inputTokenCount } = createMockResponsesStream({
+      id: 'resp-missing-context', status: 'completed', output_text: JSON.stringify(legacyProfile)
+    })
+    const deleteConversation = vi.fn(async (id: string) => ({ id, deleted: true, object: 'conversation.deleted' }))
+    const client = {
+      conversations: {
+        create: vi.fn().mockResolvedValue({ id: 'conv-missing-context' }),
+        delete: deleteConversation,
+        items: { list: vi.fn(async function* () {}), delete: vi.fn() }
+      },
+      responses: { inputTokens: { count: inputTokenCount }, stream: streamFactory }
+    } as unknown as OpenAI
+
+    await expect(generatePatientScenario(client, 'gpt-6-luna', {
+      scenarioSeed, maxAttempts: 1
+    })).rejects.toBeInstanceOf(PatientScenarioValidationError)
+    expect(deleteConversation).toHaveBeenCalledWith('conv-missing-context')
+  })
+
+  it('retries an older incomplete profile instead of accepting it for the v24 prompt', async () => {
+    const scenarioSeed = 'w'.repeat(43)
+    const completeProfile = completeScenarioProfileForSeed(scenarioSeed)
+    const {
+      identityAndSelfDescription: _identity,
+      demeanor: _demeanor,
+      functionalImpact: _functionalImpact,
+      ...previousPatientContext
+    } = completeProfile.patientContext as Record<string, unknown>
+    const unresolvedField = PATIENT_HISTORY_FIELDS.find((field) => field !== 'sexualAbuseHistory')!
+    const previousProfile = {
+      ...completeProfile,
+      patientContext: previousPatientContext,
+      history: completeProfile.history.map((entry) => entry.field === unresolvedField
+        ? { field: entry.field, status: 'unknown', value: null }
+        : entry)
+    }
+    expect(CurrentPatientScenarioProfileSchema.safeParse(previousProfile).success).toBe(true)
+
+    let responseNumber = 0
+    let conversationNumber = 0
+    const { streamFactory, inputTokenCount } = createMockResponsesStream(() => {
+      responseNumber += 1
+      return {
+        id: `resp-prompt-version-${responseNumber}`, status: 'completed',
+        output_text: JSON.stringify(responseNumber === 1 ? previousProfile : completeProfile)
+      }
+    })
+    const deleteConversation = vi.fn(async (id: string) => ({ id, deleted: true, object: 'conversation.deleted' }))
+    const client = {
+      conversations: {
+        create: vi.fn(async () => ({ id: `conv-prompt-version-${++conversationNumber}` })),
+        delete: deleteConversation,
+        items: { list: vi.fn(async function* () {}), delete: vi.fn() }
+      },
+      responses: { inputTokens: { count: inputTokenCount }, stream: streamFactory }
+    } as unknown as OpenAI
+
+    const generated = await generatePatientScenario(client, 'gpt-6-luna', {
+      scenarioSeed, maxAttempts: 2
+    })
+
+    expect(generated.conversationId).toBe('conv-prompt-version-2')
+    expect(generated.profile.patientContext).toHaveProperty('identityAndSelfDescription')
+    expect(generated.profile.patientContext).toHaveProperty('demeanor')
+    expect(generated.profile.patientContext).toHaveProperty('functionalImpact')
+    expect(deleteConversation).toHaveBeenCalledWith('conv-prompt-version-1')
+    expect(responseNumber).toBe(2)
+  })
+
+  it('continues to validate and generate already-pinned v17 structured-context sessions', async () => {
+    const scenarioSeed = 'v'.repeat(43)
+    const legacyPatientContext = Object.fromEntries(
+      Object.entries(TEST_PATIENT_CONTEXT).filter(([field]) =>
+        !['currentHealth', 'traumaAfterEffects', 'socialInteraction'].includes(field)
+      )
+    )
+    const profile = {
+      fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average',
+      reasonForVisit: 'Contraception counseling', diagnosis: null,
+      painHistoryStatus: 'absent', painEpisodes: [],
+      history: [sexualAbuseHistoryForSeed(scenarioSeed)],
+      vitalSigns: TEST_PATIENT_VITAL_SIGNS,
+      physicalExamFindings: TEST_PATIENT_PHYSICAL_EXAM_FINDINGS,
+      currentPregnancyStatus: 'unknown', currentMenopausalStatus: 'unknown',
+      patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [],
+      patientContext: legacyPatientContext
+    }
+    const { streamFactory, inputTokenCount } = createMockResponsesStream({
+      id: 'resp-pinned-v17', status: 'completed', output_text: JSON.stringify(profile)
+    })
+    const client = {
+      conversations: {
+        create: vi.fn().mockResolvedValue({ id: 'conv-pinned-v17' }),
+        delete: vi.fn(async (id: string) => ({ id, deleted: true, object: 'conversation.deleted' })),
+        items: { list: vi.fn(async function* () {}), delete: vi.fn() }
+      },
+      responses: { inputTokens: { count: inputTokenCount }, stream: streamFactory }
+    } as unknown as OpenAI
+
+    const generated = await generatePatientScenario(client, 'gpt-6-luna', {
+      promptVersion: 'patient-scenario-prompt-v17', scenarioSeed, maxAttempts: 1
+    })
+    const request = streamFactory.mock.calls[0]?.[0] as { input: Array<{ role: string; content: unknown }> }
+
+    expect(generated.profile).toMatchObject({ patientContext: legacyPatientContext })
+    expect(JSON.stringify(request.input[0]?.content)).toContain('Approved OBGYN educator-input reference')
+    expect(JSON.stringify(request.input[0]?.content)).toContain('Apply universal awareness of the possibility of trauma')
+    expect(JSON.stringify(request.input[0]?.content)).not.toContain('Use observed only for behavior directly witnessed')
+  })
+
   it('classifies OpenAI Conversation availability failures for setup fallback without misclassifying auth errors', async () => {
     const unavailable = Object.assign(new Error('connection failed'), { name: 'APIConnectionError' })
     const unavailableClient = {
@@ -166,18 +646,7 @@ describe('patient setup Conversation isolation', () => {
     const history = [{ id: 'setup-input' }, { id: 'setup-answer-key' }]
     const deleted: string[] = []
     let conversationListCalls = 0
-    const profile = {
-      fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average',
-      reasonForVisit: 'Pelvic pain', diagnosis: 'Endometriosis', painHistoryStatus: 'absent', painEpisodes: [], history: [],
-      vitalSigns: TEST_PATIENT_VITAL_SIGNS,
-      physicalExamFindings: TEST_PATIENT_PHYSICAL_EXAM_FINDINGS,
-      currentPregnancyStatus: 'unknown', currentMenopausalStatus: 'unknown',
-      patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [],
-      persona: {
-        mood: 'concerned', maturity: 'adult', verbosity: 'moderate',
-        educationLevel: 'college', willingnessToDisclose: 'gradual'
-      }
-    }
+    const profile = completeScenarioProfileForSeed('s'.repeat(43))
     const { streamFactory, inputTokenCount } = createMockResponsesStream({
       id: 'resp-1', status: 'completed', output_text: JSON.stringify(profile),
       usage: { input_tokens: 20, output_tokens: 30, total_tokens: 50 }
@@ -233,7 +702,10 @@ describe('patient setup Conversation isolation', () => {
     const canonicalCatalog = readFileSync(
       new URL('../../services/api/catalog/patient-profile.json', import.meta.url), 'utf8'
     )
-    const parsedCatalog = JSON.parse(canonicalCatalog) as { patientProfileFields: string[] }
+    const parsedCatalog = JSON.parse(canonicalCatalog) as {
+      patientProfileFields: string[]
+      wholePersonContext: { fields: string[]; disclosureContextFields: string[]; currentCanonRule: string }
+    }
     const setupInput = request.input?.[0]
     const scenarioInput = request.input?.[1]
     const catalogBlock = setupInput?.role === 'developer' ? setupInput.content[1] : undefined
@@ -256,6 +728,9 @@ describe('patient setup Conversation isolation', () => {
       .toContain('For numeric obstetric counts, negative means a value of 0; use known for a positive count')
     expect(catalogBlock?.text).toBe(`Complete canonical patient-profile parameter catalog (intact JSON):\n${canonicalCatalog}`)
     expect(parsedCatalog.patientProfileFields).toEqual(PATIENT_PROFILE_FIELDS)
+    expect(parsedCatalog.wholePersonContext.fields).toEqual(PATIENT_CONTEXT_FIELDS)
+    expect(parsedCatalog.wholePersonContext.disclosureContextFields).toEqual(PATIENT_DISCLOSURE_CONTEXT_FIELDS)
+    expect(parsedCatalog.wholePersonContext.currentCanonRule).toContain('Unknown is invalid')
     expect(catalogBlock?.prompt_cache_breakpoint).toEqual({ mode: 'explicit' })
     expect(educatorBlock?.text).toContain('Approved OBGYN educator-input reference')
     expect(educatorBlock?.text).toContain('Endometriosis')
@@ -303,18 +778,7 @@ describe('patient setup Conversation isolation', () => {
     }))
     let reservationIndex = 0
     const reserveProviderTokens = vi.fn(async () => reservations[reservationIndex++]!)
-    const profile = {
-      fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average',
-      reasonForVisit: 'Pelvic pain', diagnosis: 'Endometriosis', painHistoryStatus: 'absent', painEpisodes: [], history: [],
-      vitalSigns: TEST_PATIENT_VITAL_SIGNS,
-      physicalExamFindings: TEST_PATIENT_PHYSICAL_EXAM_FINDINGS,
-      currentPregnancyStatus: 'unknown', currentMenopausalStatus: 'unknown',
-      patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [],
-      persona: {
-        mood: 'concerned', maturity: 'adult', verbosity: 'moderate',
-        educationLevel: 'college', willingnessToDisclose: 'gradual'
-      }
-    }
+    const profile = completeScenarioProfileForSeed(seed)
     const { streamFactory, inputTokenCount } = createMockResponsesStream(() => {
       responseNumber += 1
       return {
@@ -369,11 +833,13 @@ describe('patient setup Conversation isolation', () => {
       })
     ])
     expect(responseInputs).toHaveLength(2)
-    expect(responseInputs[0]).toBe(responseInputs[1])
+    expect(responseInputs[0]).not.toBe(responseInputs[1])
     expect(responseInputs[0]).toContain(`Stable scenario variation seed: ${seed}`)
+    expect(responseInputs[1]).toContain('Correction for this retry: include the complete patientContext object')
+    expect(responseInputs[1]).toContain('include every canonical history field exactly once and use no unknown status anywhere')
     expect(responseInputs[0]).toContain('no more than two distinct pain episodes across all causes')
     expect(responseInputs[0]).toContain('Keep each episode’s location, onset, quality, severity, pattern, duration, and provoking/relieving factors independent')
-    expect(responseInputs[0]).toContain('include miscellaneousDetailsNos as unknown')
+    expect(responseInputs[0]).toContain('fully author miscellaneousDetailsNos with the patient-specific associated symptoms')
     expect(responseInputs[0]).toContain('numberPregnanciesWithLiveBirth counts pregnancies resulting in one or more live-born infants')
     expect(responseInputs[0]).toContain('a multiple pregnancy counts once in the former and once per live-born infant in the latter')
     expect(responseInputs[0]).toContain('In this PP, parity (P) is the patient-reported number of completed prior pregnancies reaching 20 weeks or later')

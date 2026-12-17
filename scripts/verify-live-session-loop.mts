@@ -7,7 +7,12 @@ import { parseEnv } from 'node:util'
 import { chromium, type Browser, type Page } from '@playwright/test'
 import { createApiApp } from '../services/api/src/app.ts'
 import { createServiceClients } from '../services/api/src/clients.ts'
-import { deletePatientSetupConversation } from '../services/api/src/patient-profile.ts'
+import { PATIENT_TURN_POLICY_VERSION, PATIENT_TURN_PROMPT_VERSION } from '../services/api/src/patient-turn.ts'
+import {
+  deletePatientSetupConversation,
+  PATIENT_SCENARIO_PROMPT_VERSION
+} from '../services/api/src/patient-profile.ts'
+import { summarizeCurrentPatientScenario } from '../services/api/src/current-scenario-review.ts'
 import { createRedisPatientStateStore } from '../services/api/src/patient-state-store.ts'
 import { createSessionEventWorker } from '../services/api/src/session-event-worker.ts'
 import { cleanupLiveVerificationConversations } from '../services/api/src/live-verification-conversation-cleanup.ts'
@@ -184,6 +189,7 @@ let liveBrowser: Browser | undefined
 let liveAudioPage: Page | undefined
 let providerCleanupFailures = 0
 let providerAudioCallCleanupFailures = 0
+let patientTurnGenerationCalls = 0
 let currentStep = 'prepare isolated PostgreSQL and Redis'
 const syntheticSpeech = 'Could you tell me what brought you in today?'
 const syntheticSpeechWav = runLiveAudio
@@ -291,6 +297,13 @@ try {
       }
     }
   }
+  const generatePatientTurn = serviceClients.dependencies.generatePatientTurn
+  if (generatePatientTurn) {
+    serviceClients.dependencies.generatePatientTurn = async (...args) => {
+      patientTurnGenerationCalls += 1
+      return generatePatientTurn(...args)
+    }
+  }
   const createTranscriptionCall = serviceClients.dependencies.createTranscriptionCall
   if (createTranscriptionCall) {
     serviceClients.dependencies.createTranscriptionCall = async (sdpOffer) => {
@@ -350,17 +363,55 @@ try {
   serviceClients.dependencies.allowedOrigins = [apiBase]
 
   currentStep = 'reserve an authenticated session'
-  const createdResponse = await fetch(`${apiBase}/api/sessions`, { method: 'POST', headers: authHeaders })
+  const sessionCreationIdempotencyKey = `live-session-create-${randomBytes(12).toString('hex')}`
+  const createdResponse = await fetch(`${apiBase}/api/sessions`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'idempotency-key': sessionCreationIdempotencyKey }
+  })
   const created = await createdResponse.json() as { sessionId?: string; status?: string }
   if (createdResponse.status !== 201 || created.status !== 'initializing' || !created.sessionId) {
     throw new Error(`Live API could not reserve a session (HTTP ${createdResponse.status}).`)
   }
   sessionId = created.sessionId
+  currentStep = 'retry session creation with the original idempotency key'
+  const creationRetryResponse = await fetch(`${apiBase}/api/sessions`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'idempotency-key': sessionCreationIdempotencyKey }
+  })
+  const creationRetry = await creationRetryResponse.json() as typeof created
+  if (creationRetryResponse.status !== 201 || creationRetry.sessionId !== created.sessionId ||
+      creationRetry.status !== created.status) {
+    throw new Error('Same-key live session creation retry did not return the original session.')
+  }
+  const sessionUsage = await testPool.query<{ used: string }>(
+    `SELECT used::text AS used FROM tenant_monthly_usage WHERE tenant_id = $1 AND feature = 'sessions'`,
+    [tenantId]
+  )
+  const userSessionUsage = await testPool.query<{ used: string }>(
+    `SELECT used::text AS used FROM tenant_user_monthly_usage
+     WHERE tenant_id = $1 AND subject_id = $2 AND feature = 'sessions'`,
+    [tenantId, subjectId]
+  )
+  if (sessionUsage.rows[0]?.used !== '1' || userSessionUsage.rows[0]?.used !== '1') {
+    throw new Error('Same-key session creation retry reserved session quota more than once.')
+  }
+  const creationConflictResponse = await fetch(`${apiBase}/api/sessions`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'idempotency-key': sessionCreationIdempotencyKey, 'content-type': 'application/json' },
+    body: JSON.stringify({ groupCode: 'gptnursing' })
+  })
+  if (creationConflictResponse.status !== 409) {
+    throw new Error('Changed live session creation content did not conflict with the original key.')
+  }
+  verificationSummary.sessionCreationSameKeyRetryReusedSession = true
+  verificationSummary.sessionCreationChangedRequestConflicted = true
+  verificationSummary.sessionCreationQuotaReservedOnce = true
 
   currentStep = 'generate and verify the live patient setup'
+  const setupIdempotencyKey = `scenario-setup-${sessionId}`
   const setupResponse = await fetch(`${apiBase}/api/sessions/${sessionId}/setup`, {
     method: 'POST',
-    headers: { ...authHeaders, 'idempotency-key': `scenario-setup-${sessionId}` }
+    headers: { ...authHeaders, 'idempotency-key': setupIdempotencyKey }
   })
   const setup = await setupResponse.json() as {
     sessionId?: string
@@ -389,6 +440,28 @@ try {
   if (!conversationId || !binding.rows[0]?.scenario_fingerprint) {
     throw new Error('Live scenario setup did not persist its provider Conversation and scenario fingerprint.')
   }
+  currentStep = 'retry setup with the original idempotency key'
+  const setupRetryResponse = await fetch(`${apiBase}/api/sessions/${sessionId}/setup`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'idempotency-key': setupIdempotencyKey }
+  })
+  const setupRetry = await setupRetryResponse.json() as typeof setup
+  if (setupRetryResponse.status !== 200 || setupRetry.status !== setup.status ||
+      setupRetry.sessionId !== setup.sessionId ||
+      JSON.stringify(setupRetry.patient) !== JSON.stringify(setup.patient) ||
+      JSON.stringify(setupRetry.readiness) !== JSON.stringify(setup.readiness)) {
+    throw new Error('Same-key live setup retry did not return the accepted learner-safe scenario.')
+  }
+  const bindingAfterRetry = await testPool.query<{ provider_conversation_id: string; scenario_fingerprint: string }>(
+    `SELECT provider_conversation_id, scenario_fingerprint
+     FROM session_identity_binding WHERE session_id = $1`,
+    [sessionId]
+  )
+  if (bindingAfterRetry.rows[0]?.provider_conversation_id !== conversationId ||
+      bindingAfterRetry.rows[0]?.scenario_fingerprint !== binding.rows[0].scenario_fingerprint) {
+    throw new Error('Same-key live setup retry changed the immutable scenario or provider binding.')
+  }
+  verificationSummary.setupSameKeyRetryReusedScenario = true
 
   const redisState = createRedisPatientStateStore(workerRedis)
   const readyState = await redisState.read(sessionId)
@@ -396,6 +469,16 @@ try {
       readyState.profileDigest !== binding.rows[0]?.scenario_fingerprint) {
     throw new Error('Live setup did not persist the same scenario and Conversation in RedisJSON.')
   }
+  const scenarioProfileResult = await testPool.query<{ profile_json: unknown }>(
+    'SELECT profile_json FROM patient_scenarios WHERE session_id = $1', [sessionId]
+  )
+  Object.assign(verificationSummary, summarizeCurrentPatientScenario(
+    scenarioProfileResult.rows[0]?.profile_json,
+    readyState?.schemaVersion ?? 0
+  ))
+  verificationSummary.patientScenarioPromptVersion = PATIENT_SCENARIO_PROMPT_VERSION
+  verificationSummary.patientTurnPromptVersion = PATIENT_TURN_PROMPT_VERSION
+  verificationSummary.patientTurnPolicyVersion = PATIENT_TURN_POLICY_VERSION
   currentStep = 'read the ready encounter through owner-scoped lookup'
   const currentBeforeTurnResponse = await fetch(`${apiBase}/api/encounters/current`, { headers: authHeaders })
   const currentBeforeTurn = await currentBeforeTurnResponse.json() as {
@@ -494,24 +577,84 @@ try {
   if (turnResponse.status !== 200 || turn.turnId !== turnId || !turn.text?.trim()) {
     throw new Error(`Live patient turn failed serialized API validation (HTTP ${turnResponse.status}).`)
   }
-  currentStep = 'restore the accepted turn through the same encounter'
+  const generationCallsAfterFirstTurn = patientTurnGenerationCalls
+  currentStep = 'retry the accepted patient turn with the same turn ID and text'
+  const turnRetryResponse = await fetch(`${apiBase}/api/sessions/${sessionId}/turns`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ turnId, text: learnerQuestion, modality: learnerQuestionModality })
+  })
+  const turnRetry = await turnRetryResponse.json() as typeof turn
+  if (turnRetryResponse.status !== 200 || JSON.stringify(turnRetry) !== JSON.stringify(turn) ||
+      patientTurnGenerationCalls !== generationCallsAfterFirstTurn) {
+    throw new Error('Same-ID live turn retry did not return the saved reply without another generation call.')
+  }
+  currentStep = 'reject a conflicting reuse of the accepted patient turn ID'
+  const conflictingTurnRetryResponse = await fetch(`${apiBase}/api/sessions/${sessionId}/turns`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ turnId, text: `${learnerQuestion} Please tell me more.`, modality: learnerQuestionModality })
+  })
+  if (conflictingTurnRetryResponse.status !== 409 ||
+      patientTurnGenerationCalls !== generationCallsAfterFirstTurn) {
+    throw new Error('Conflicting turn-ID reuse was not rejected before another generation call.')
+  }
+  verificationSummary.turnSameIdRetryReturnedSavedReply = true
+  verificationSummary.turnConflictRejectedWithoutGeneration = true
+  const followUpTurnId = `live-followup-${randomBytes(8).toString('hex')}`
+  currentStep = 'submit a second sequential patient turn'
+  const generationCallsBeforeFollowUp = patientTurnGenerationCalls
+  const followUpResponse = await fetch(`${apiBase}/api/sessions/${sessionId}/turns`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      turnId: followUpTurnId,
+      text: 'Could you repeat your last answer?',
+      modality: 'typed'
+    })
+  })
+  const followUpTurn = await followUpResponse.json() as { turnId?: string; text?: string }
+  if (followUpResponse.status !== 200 || followUpTurn.turnId !== followUpTurnId || !followUpTurn.text?.trim() ||
+      patientTurnGenerationCalls <= generationCallsBeforeFollowUp) {
+    throw new Error('The session did not accept a new sequential follow-up turn.')
+  }
+  const generationCallsAfterFollowUp = patientTurnGenerationCalls
+  currentStep = 'retry the earlier accepted turn after the follow-up turn'
+  const historicalRetryResponse = await fetch(`${apiBase}/api/sessions/${sessionId}/turns`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ turnId, text: learnerQuestion, modality: learnerQuestionModality })
+  })
+  const historicalRetry = await historicalRetryResponse.json() as typeof turn
+  if (historicalRetryResponse.status !== 200 || JSON.stringify(historicalRetry) !== JSON.stringify(turn) ||
+      patientTurnGenerationCalls !== generationCallsAfterFollowUp) {
+    throw new Error('Retrying an earlier turn after conversation progress changed its reply or regenerated it.')
+  }
+  verificationSummary.historicalTurnRetryReturnedSavedReply = true
+  verificationSummary.liveTwoTurnConversationRestored = true
+  currentStep = 'restore both accepted turns through the same encounter'
   const currentAfterTurnResponse = await fetch(`${apiBase}/api/encounters/current`, { headers: authHeaders })
   const currentAfterTurn = await currentAfterTurnResponse.json() as {
     encounter?: { sessionId?: string; status?: string; transcript?: Array<{ learnerMessage: string; patientResponse: string }> }
   }
-  const resumedTurn = currentAfterTurn.encounter?.transcript?.[0]
+  const resumedFirstTurn = currentAfterTurn.encounter?.transcript?.[0]
+  const resumedFollowUpTurn = currentAfterTurn.encounter?.transcript?.[1]
   verificationSummary.currentEncounterRestoreChecks = {
     httpOk: currentAfterTurnResponse.status === 200,
     sameSession: currentAfterTurn.encounter?.sessionId === sessionId,
     activeStatus: currentAfterTurn.encounter?.status === 'active',
-    oneTranscriptTurn: currentAfterTurn.encounter?.transcript?.length === 1,
-    turnTextMatches: resumedTurn?.learnerMessage === learnerQuestion,
-    patientReplyMatches: resumedTurn?.patientResponse === turn.text
+    twoTranscriptTurns: currentAfterTurn.encounter?.transcript?.length === 2,
+    firstTurnMatches: resumedFirstTurn?.learnerMessage === learnerQuestion &&
+      resumedFirstTurn.patientResponse === turn.text,
+    followUpTurnMatches: resumedFollowUpTurn?.learnerMessage === 'Could you repeat your last answer?' &&
+      resumedFollowUpTurn.patientResponse === followUpTurn.text
   }
   if (currentAfterTurnResponse.status !== 200 || currentAfterTurn.encounter?.sessionId !== sessionId ||
-      currentAfterTurn.encounter.status !== 'active' || currentAfterTurn.encounter.transcript?.length !== 1 ||
-      resumedTurn?.learnerMessage !== learnerQuestion || resumedTurn.patientResponse !== turn.text) {
-    throw new Error('The accepted live turn did not return through the same owner-scoped encounter transcript.')
+      currentAfterTurn.encounter.status !== 'active' || currentAfterTurn.encounter.transcript?.length !== 2 ||
+      resumedFirstTurn?.learnerMessage !== learnerQuestion || resumedFirstTurn.patientResponse !== turn.text ||
+      resumedFollowUpTurn?.learnerMessage !== 'Could you repeat your last answer?' ||
+      resumedFollowUpTurn.patientResponse !== followUpTurn.text) {
+    throw new Error('Both accepted live turns did not restore in order through the same owner-scoped encounter.')
   }
 
   currentStep = 'persist the transcript and provider metering'
@@ -523,8 +666,17 @@ try {
   for (let attempt = 0; attempt < 5; attempt += 1) {
     if (await eventWorker.processOnce() === 0) break
   }
-  const durableTranscript = await testPool.query<{ count: number }>(
-    'SELECT count(*)::int AS count FROM session_transcript WHERE session_id = $1', [sessionId]
+  const durableTranscript = await testPool.query<{
+    turn_id: string
+    sequence: string
+    utterance_index: number
+    speaker: string
+    content: string
+  }>(
+    `SELECT turn_id, sequence, utterance_index, speaker, content
+     FROM session_transcript WHERE session_id = $1
+     ORDER BY sequence, utterance_index`,
+    [sessionId]
   )
   const durableUsage = await testPool.query<{
     operation: string
@@ -538,8 +690,17 @@ try {
      FROM provider_usage WHERE session_id = $1 ORDER BY occurred_at, operation`,
     [sessionId]
   )
-  if (durableTranscript.rows[0]?.count !== 2 || durableUsage.rows.length < 2) {
-    throw new Error('The live setup and accepted turn were not persisted by the session event worker.')
+  const durableUtterances = durableTranscript.rows
+  if (durableUtterances.length !== 4 || durableUsage.rows.length < 3 ||
+      durableUtterances[0]?.turn_id !== turnId || durableUtterances[0].utterance_index !== 1 ||
+      durableUtterances[0].speaker !== 'learner' || durableUtterances[0].content !== learnerQuestion ||
+      durableUtterances[1]?.turn_id !== turnId || durableUtterances[1].utterance_index !== 2 ||
+      durableUtterances[1].speaker !== 'patient' || durableUtterances[1].content !== turn.text ||
+      durableUtterances[2]?.turn_id !== followUpTurnId || durableUtterances[2].utterance_index !== 1 ||
+      durableUtterances[2].speaker !== 'learner' || durableUtterances[2].content !== 'Could you repeat your last answer?' ||
+      durableUtterances[3]?.turn_id !== followUpTurnId || durableUtterances[3].utterance_index !== 2 ||
+      durableUtterances[3].speaker !== 'patient' || durableUtterances[3].content !== followUpTurn.text) {
+    throw new Error('The live setup and both accepted turns were not persisted by the session event worker.')
   }
 
   verificationSummary.model = env.OPENAI_MODEL?.trim() || 'gpt-6-luna'
@@ -547,8 +708,10 @@ try {
   verificationSummary.learnerSafeSetup = true
   verificationSummary.redisConversationBinding = true
   verificationSummary.currentEncounterResolvesSameSession = true
-  verificationSummary.liveTurnAcceptedAndRestored = true
-  verificationSummary.persistedTranscriptRows = durableTranscript.rows[0]?.count
+  verificationSummary.liveTurnsAcceptedAndRestored = true
+  verificationSummary.patientTurnGenerationCalls = patientTurnGenerationCalls
+  verificationSummary.persistedTranscriptRows = durableUtterances.length
+  verificationSummary.durableTranscriptOrderVerified = true
   verificationSummary.providerUsage = durableUsage.rows.map((sample) => ({
     operation: sample.operation,
     inputTokens: Number(sample.input_tokens),

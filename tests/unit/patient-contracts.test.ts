@@ -13,6 +13,8 @@ import {
   PATIENT_CHART_FIELDS,
   PATIENT_PHYSICAL_EXAM_FINDING_FIELDS,
   PATIENT_PROFILE_FIELDS,
+  PATIENT_CONTEXT_FIELDS,
+  PATIENT_DISCLOSURE_CONTEXT_FIELDS,
   PatientPhysicalExamFindingsSchema,
   PatientVitalSignsSchema,
   PatientScenarioProfileSchema,
@@ -44,6 +46,11 @@ import {
 
 const PatientProfileCatalogSchema = z.object({
   patientProfileFields: z.array(z.string().min(1)),
+  wholePersonContext: z.object({
+    fields: z.array(z.string().min(1)),
+    disclosureContextFields: z.array(z.string().min(1)),
+    currentCanonRule: z.string().min(1)
+  }).strict(),
   painEpisodePolicy: z.object({
     maximumInstances: z.literal(2),
     identityFields: z.array(z.enum(['pain-1', 'pain-2'])).length(2),
@@ -89,7 +96,7 @@ describe('shared patient API schemas', () => {
       promptVersion: 'patient-turn-prompt-v10',
       modelVersion: 'gpt-6-luna',
       schemaVersion: 4,
-      policyVersion: 'patient-turn-policy-v10',
+      policyVersion: 'patient-turn-policy-v11',
       rubricVersion: null
     }
 
@@ -116,6 +123,8 @@ describe('shared patient API schemas', () => {
       .matchAll(/^\| `([^`]+)` \|/gm)].map((match) => match[1]!)
 
     expect(document.patientProfileFields).toEqual(PATIENT_PROFILE_FIELDS)
+    expect(document.wholePersonContext.fields).toEqual(PATIENT_CONTEXT_FIELDS)
+    expect(document.wholePersonContext.disclosureContextFields).toEqual(PATIENT_DISCLOSURE_CONTEXT_FIELDS)
     expect([...documentedFields].filter((field) => field !== 'reasonForVisit').sort())
       .toEqual([...document.patientProfileFields].filter((field) => field !== 'reasonForVisit').sort())
     expect(responseGuidanceText).toContain('`reasonForVisit` is required setup information')
@@ -254,6 +263,7 @@ describe('shared patient API schemas', () => {
       profile
     }
     expect(ImmutablePatientScenarioSchema.safeParse(scenario).success).toBe(true)
+    expect(ImmutablePatientScenarioSchema.safeParse({ ...scenario, schemaVersion: 9 }).success).toBe(false)
     const twoEpisodeProfile = {
       ...profile,
       painHistoryStatus: 'present',
@@ -485,7 +495,7 @@ describe('shared patient API schemas', () => {
       learnerMessage: 'What brings you in?',
       versions: {
         promptVersion: 'patient-turn-prompt-v10', modelVersion: 'gpt-6-luna',
-        schemaVersion: 4, policyVersion: 'patient-turn-policy-v10', rubricVersion: null
+        schemaVersion: 4, policyVersion: 'patient-turn-policy-v11', rubricVersion: null
       },
       patientResponse: 'I have pelvic pain.', patientReportedFacts: [], historyCoverage: [],
       patientReportedPainFacts: [],

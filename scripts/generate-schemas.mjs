@@ -9,6 +9,8 @@ import {
 } from '../app/schemas/patient-api.ts'
 import {
   PATIENT_HISTORY_FIELDS,
+  PATIENT_CONTEXT_FIELDS,
+  PATIENT_DISCLOSURE_CONTEXT_FIELDS,
   PAIN_PROFILE_FIELDS,
   PATIENT_CHART_FIELDS,
   PATIENT_PHYSICAL_EXAM_FINDING_FIELDS,
@@ -78,6 +80,11 @@ const patientProfileDocument = z.object({
   }).strict(),
   chartFindings: z.object({ fields: z.array(z.string().min(1)) }).passthrough(),
   physicalExamFindings: z.object({ fields: z.array(z.string().min(1)) }).passthrough(),
+  wholePersonContext: z.object({
+    fields: z.array(z.string().min(1)),
+    disclosureContextFields: z.array(z.string().min(1)),
+    currentCanonRule: z.string().min(1)
+  }).strict(),
   setupProfileFields: z.array(z.string().min(1)).length(5),
   setupProfileTemplate: z.object({
     fullName: z.string().min(1),
@@ -105,6 +112,10 @@ if (JSON.stringify(patientProfileDocument.chartFindings.fields) !== JSON.stringi
 }
 if (JSON.stringify(patientProfileDocument.physicalExamFindings.fields) !== JSON.stringify(PATIENT_PHYSICAL_EXAM_FINDING_FIELDS)) {
   throw new Error('services/api/src/patient-profile.ts physical exam fields must match services/api/catalog/patient-profile.json.')
+}
+if (JSON.stringify(patientProfileDocument.wholePersonContext.fields) !== JSON.stringify(PATIENT_CONTEXT_FIELDS) ||
+    JSON.stringify(patientProfileDocument.wholePersonContext.disclosureContextFields) !== JSON.stringify(PATIENT_DISCLOSURE_CONTEXT_FIELDS)) {
+  throw new Error('services/api/src/patient-profile.ts whole-person context fields must match services/api/catalog/patient-profile.json.')
 }
 if (
   JSON.stringify(Object.keys(patientProfileDocument.setupProfileTemplate)) !==

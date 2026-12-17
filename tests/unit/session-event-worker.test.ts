@@ -9,7 +9,7 @@ const turn = {
   acceptedAt: '2026-10-01T00:01:00.000Z', phase: 'history', learnerMessage: 'What brings you in?',
   versions: {
     promptVersion: 'patient-turn-prompt-v10', modelVersion: 'gpt-6-luna',
-    schemaVersion: 4, policyVersion: 'patient-turn-policy-v10', rubricVersion: null
+    schemaVersion: 4, policyVersion: 'patient-turn-policy-v11', rubricVersion: null
   },
   learnerModality: 'typed', patientResponse: 'I have pelvic pain.', patientReportedFacts: [], historyCoverage: [],
   patientReportedPainFacts: [],
@@ -81,6 +81,7 @@ function workerHarness(options: {
   existingAudit?: { session_id: string; turn_id_hash: string; event_type: string; attempt_count: number; occurred_at: Date }
   existingArchiveJob?: { terminal_event_id: string }
   failInsert?: boolean
+  failDraftDelete?: boolean
   failArchiveJob?: boolean
   failUsageInsert?: boolean
   streamEvent?: unknown
@@ -177,6 +178,12 @@ function workerHarness(options: {
       order.push('insert-outcome')
       return { rows: [], rowCount: 1 }
     }
+    if (sql.includes('DELETE FROM app_assessment_drafts')) {
+      if (options.failDraftDelete) throw new Error('assessment draft database unavailable')
+      order.push('delete-draft')
+      expect(values).toEqual([sessionId])
+      return { rows: [], rowCount: 1 }
+    }
     if (sql.includes('INSERT INTO session_archive_jobs')) {
       if (options.failArchiveJob) throw new Error('archive queue database unavailable')
       order.push('insert-archive-job')
@@ -248,7 +255,7 @@ describe('PostgreSQL session event worker', () => {
     await expect(harness.worker.processOnce()).resolves.toBe(1)
 
     expect(harness.order).toEqual([
-      'begin', 'insert', 'insert-outcome', 'insert-archive-job', 'commit', 'ack-delete'
+      'begin', 'insert', 'insert-outcome', 'delete-draft', 'insert-archive-job', 'commit', 'ack-delete'
     ])
     expect(harness.query).toHaveBeenCalledWith(expect.stringContaining('INSERT INTO session_archive_jobs'), [
       sessionId, terminalEvent.eventId
@@ -261,7 +268,7 @@ describe('PostgreSQL session event worker', () => {
 
     await expect(harness.worker.processOnce()).rejects.toThrow('archive queue database unavailable')
 
-    expect(harness.order).toEqual(['begin', 'insert', 'insert-outcome', 'rollback'])
+    expect(harness.order).toEqual(['begin', 'insert', 'insert-outcome', 'delete-draft', 'rollback'])
     expect(harness.redis.sendCommand.mock.calls.filter(([command]) => command[0] === 'EVAL')).toHaveLength(0)
   })
 
@@ -270,8 +277,33 @@ describe('PostgreSQL session event worker', () => {
 
     await expect(harness.worker.processOnce()).resolves.toBe(1)
 
-    expect(harness.order).toEqual(['begin', 'insert-archive-job', 'commit', 'ack-delete'])
+    expect(harness.order).toEqual(['begin', 'delete-draft', 'insert-archive-job', 'commit', 'ack-delete'])
     expect(harness.query).not.toHaveBeenCalledWith(expect.stringContaining('INSERT INTO session_outcomes'), expect.anything())
+  })
+
+  it('removes an assessment draft when a cancellation event is redelivered', async () => {
+    const harness = workerHarness({
+      streamEvent: terminalEvent,
+      existing: true,
+      existingArchiveJob: { terminal_event_id: terminalEvent.eventId }
+    })
+
+    await expect(harness.worker.processOnce()).resolves.toBe(1)
+
+    expect(harness.order).toEqual(['begin', 'delete-draft', 'insert-archive-job', 'commit', 'ack-delete'])
+    expect(harness.query).toHaveBeenCalledWith(
+      expect.stringMatching(/DELETE FROM app_assessment_drafts/),
+      [sessionId]
+    )
+  })
+
+  it('keeps a cancellation event pending when assessment draft cleanup fails', async () => {
+    const harness = workerHarness({ streamEvent: terminalEvent, failDraftDelete: true })
+
+    await expect(harness.worker.processOnce()).rejects.toThrow('assessment draft database unavailable')
+
+    expect(harness.order).toEqual(['begin', 'insert', 'insert-outcome', 'rollback'])
+    expect(harness.redis.sendCommand.mock.calls.filter(([command]) => command[0] === 'EVAL')).toHaveLength(0)
   })
 
   it('keeps a terminal retry pending if its archive job points to a different terminal event', async () => {
@@ -283,7 +315,7 @@ describe('PostgreSQL session event worker', () => {
 
     await expect(harness.worker.processOnce()).rejects.toThrow('different terminal event')
 
-    expect(harness.order).toEqual(['begin', 'insert-archive-job', 'rollback'])
+    expect(harness.order).toEqual(['begin', 'delete-draft', 'insert-archive-job', 'rollback'])
     expect(harness.redis.sendCommand.mock.calls.filter(([command]) => command[0] === 'EVAL')).toHaveLength(0)
   })
 
