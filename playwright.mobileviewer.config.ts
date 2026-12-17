@@ -38,7 +38,7 @@ export default defineConfig({
     }
   ],
   webServer: {
-    command: `env -u NO_COLOR NUXT_PUBLIC_SUPABASE_URL=https://localhost:${mobileViewerSupabasePort} NUXT_PUBLIC_SUPABASE_KEY=test-publishable-key NUXT_API_INTERNAL_BASE=https://localhost:${mobileViewerHttpsPort} node scripts/playwright-https-server.mjs ${mobileViewerHttpsPort} ${mobileViewerAppPort}`,
+    command: `env -u NO_COLOR NUXT_PUBLIC_API_BASE='' NUXT_PUBLIC_SUPABASE_URL=https://localhost:${mobileViewerSupabasePort} NUXT_PUBLIC_SUPABASE_KEY=test-publishable-key NUXT_API_INTERNAL_BASE=https://localhost:${mobileViewerHttpsPort} node scripts/playwright-https-server.mjs ${mobileViewerHttpsPort} ${mobileViewerAppPort}`,
     reuseExistingServer: false,
     ignoreHTTPSErrors: true,
     url: `https://localhost:${mobileViewerHttpsPort}`

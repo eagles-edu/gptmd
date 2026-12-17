@@ -13,6 +13,7 @@ import { parseEnv } from 'node:util'
 import { createApiApp } from '../services/api/src/app.ts'
 import { createRedisPatientStateStore } from '../services/api/src/patient-state-store.ts'
 import { createRedisRequestRateLimitStore, hashRateLimitKey } from '../services/api/src/request-rate-limit.ts'
+import { createPostgresAuthSessionStore } from '../services/api/src/auth-sessions.ts'
 import { createPostgresSessionStore } from '../services/api/src/session-store.ts'
 import { createPostgresOrganizationAiTimeBudgetStore } from '../services/api/src/organization-ai-time-budget.ts'
 import { createPostgresProviderTokenReservationStore } from '../services/api/src/provider-token-reservations.ts'
@@ -159,7 +160,9 @@ const apiPort = await getFreePort()
 const supabasePort = await getFreePort()
 const apiBase = `http://127.0.0.1:${apiPort}`
 const supabaseOrigin = `https://localhost:${supabasePort}`
-process.env.NUXT_PUBLIC_API_BASE = apiBase
+process.env.NUXT_PUBLIC_API_BASE = ''
+process.env.NUXT_API_INTERNAL_BASE = apiBase
+process.env.GPTMD_E2E_API_PROXY_TARGET = apiBase
 process.env.NUXT_PUBLIC_SUPABASE_URL = supabaseOrigin
 process.env.NUXT_PUBLIC_SUPABASE_KEY = 'phase-two-verification-test-key'
 console.error('[phase2-verify] Building the isolated Nuxt browser fixture.')
@@ -549,6 +552,8 @@ try {
     postgres: { query: () => testPool.query('SELECT 1') },
     openaiConfigured: true,
     generateResponse: null,
+    authSessionStore: createPostgresAuthSessionStore(testPool),
+    authSessionCookieSecure: true,
     reserveProviderTokens: (input) => providerTokenReservations.reserve(input),
     sessionArchiveStore,
     tokenEntitlementStore,
@@ -1449,7 +1454,8 @@ try {
   ], {
     env: {
       ...process.env,
-      NUXT_PUBLIC_API_BASE: apiBase,
+      NUXT_PUBLIC_API_BASE: '',
+      GPTMD_E2E_API_PROXY_TARGET: apiBase,
       NUXT_PUBLIC_SUPABASE_URL: supabaseOrigin,
       NUXT_PUBLIC_SUPABASE_KEY: 'phase-two-verification-test-key',
       NODE_EXTRA_CA_CERTS: cert
@@ -1486,10 +1492,36 @@ try {
       browserApiErrors.push(`${response.request().method()} ${url.pathname}: ${response.status()}`)
     }
   })
+  const browserAuthSession = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === '/auth/session', { timeout: 10_000 }
+  )
   await page.goto(`${webOrigin}/`)
   await page.getByRole('heading', { name: 'Your practice space' }).waitFor({ state: 'visible' })
+  const authSessionResponse = await browserAuthSession
+  const authSessionBody = await authSessionResponse.json().catch(() => null)
+  if (authSessionResponse.status() !== 200 || authSessionBody?.user?.email !== 'phase2-browser@example.test') {
+    const pageText = await page.locator('body').innerText().catch(() => '')
+    const runtimeConfig = await page.evaluate(() => ({
+      serverOwnedAuth: window.__NUXT__?.config?.public?.serverOwnedAuth,
+      apiBase: window.__NUXT__?.config?.public?.apiBase,
+      supabaseConfigured: Boolean(window.__NUXT__?.config?.public?.supabaseUrl &&
+        window.__NUXT__?.config?.public?.supabaseKey)
+    })).catch(() => null)
+    throw new Error(`Browser auth bootstrap failed: status=${authSessionResponse.status()} ` +
+      `userEmail=${authSessionBody?.user?.email ?? 'none'} ` +
+      `Supabase requests=${JSON.stringify(supabaseRequests)} ` +
+      `API errors=${JSON.stringify(browserApiErrors)} ` +
+      `runtime=${JSON.stringify(runtimeConfig)} page=${pageText.slice(0, 1200)}`)
+  }
   await page.getByRole('heading', { name: 'phase2-browser@example.test' }).waitFor({ state: 'visible' })
-  await page.getByRole('link', { name: 'Begin Visit' }).first().waitFor({ state: 'visible' })
+  try {
+    await page.getByRole('link', { name: 'Begin Visit' }).first().waitFor({ state: 'visible', timeout: 10_000 })
+  } catch (error) {
+    const pageText = await page.locator('body').innerText().catch(() => '')
+    throw new Error(`Signed-in browser workspace bootstrap failed: ` +
+      `API requests=${JSON.stringify(browserApiRequests)} API errors=${JSON.stringify(browserApiErrors)} ` +
+      `page=${pageText.slice(0, 1600)}`, { cause: error })
+  }
   const sessionCreatedResponse = page.waitForResponse((response) =>
     response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/sessions')
   await page.getByRole('link', { name: 'Begin Visit' }).first().click()

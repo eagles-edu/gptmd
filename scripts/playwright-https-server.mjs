@@ -7,9 +7,22 @@ import { getE2ECertificate } from './e2e-certificate.mjs'
 
 const publicPort = Number(process.argv[2])
 const upstreamPort = Number(process.argv[3])
+const apiProxyTarget = process.env.GPTMD_E2E_API_PROXY_TARGET
 let testAuthRefreshCount = 0
 if (!Number.isInteger(publicPort) || !Number.isInteger(upstreamPort)) {
   throw new Error('Usage: node scripts/playwright-https-server.mjs <https-port> <upstream-port>')
+}
+let apiProxy
+if (apiProxyTarget) {
+  try {
+    apiProxy = new URL(apiProxyTarget)
+  } catch {
+    throw new Error('GPTMD_E2E_API_PROXY_TARGET must be a loopback HTTP URL')
+  }
+  if (apiProxy.protocol !== 'http:' || apiProxy.hostname !== '127.0.0.1' ||
+      !apiProxy.port || apiProxy.pathname !== '/' || apiProxy.search || apiProxy.hash || apiProxy.username || apiProxy.password) {
+    throw new Error('GPTMD_E2E_API_PROXY_TARGET must be http://127.0.0.1:<port>')
+  }
 }
 
 const { key, cert } = getE2ECertificate()
@@ -179,12 +192,17 @@ const server = createHttpsServer({ key: readFileSync(key), cert: readFileSync(ce
   if (respondToTestAuth(request, response)) return
   if (respondToTestApiAuthSession(request, response)) return
 
+  const isApiProxyRequest = apiProxy && request.url?.startsWith('/api/')
   const proxy = httpRequest({
-    host: '127.0.0.1',
-    port: upstreamPort,
+    host: isApiProxyRequest ? apiProxy.hostname : '127.0.0.1',
+    port: isApiProxyRequest ? Number(apiProxy.port) : upstreamPort,
     path: request.url,
     method: request.method,
-    headers: { ...request.headers, host: `localhost:${publicPort}`, 'x-forwarded-proto': 'https' }
+    headers: {
+      ...request.headers,
+      host: isApiProxyRequest ? apiProxy.host : `localhost:${publicPort}`,
+      'x-forwarded-proto': 'https'
+    }
   }, (upstreamResponse) => {
     response.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers)
     upstreamResponse.pipe(response)

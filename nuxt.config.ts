@@ -44,6 +44,7 @@ export default defineNuxtConfig({
     }
   },
   security: {
+    ...(process.env.GPTMD_E2E_TEST === 'true' ? { rateLimiter: false } : {}),
     headers: {
       permissionsPolicy: {
         microphone: ['self']
