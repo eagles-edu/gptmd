@@ -1,7 +1,9 @@
 import { expect, test } from '@playwright/test'
 
 test('clinician can filter the educator prompt library without implying audio or scoring', async ({ page }) => {
+  const authBootstrap = page.waitForResponse((response) => new URL(response.url()).pathname === '/auth/session')
   await page.goto('/history-taking')
+  await authBootstrap
 
   await expect(page.getByRole('heading', { name: 'Practice the questions' })).toBeVisible()
   await expect(page.locator('.audio-status')).toContainText('Reference recordings are not available yet')
