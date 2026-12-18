@@ -17,4 +17,9 @@ adapters = []
 root = ".curatormd-v2/staging"
 
 [persistence]
-targets = ["persistence/HISTORY.md", "persistence/LESSONS-LEARNED.md"]
+targets = [
+  "persistence/AGENTS.md",
+  "persistence/SOP.md",
+  "persistence/HISTORY.md",
+  "persistence/LESSONS-LEARNED.md",
+]

@@ -1152,3 +1152,277 @@ callback or broaden the CRS exclusion for that separate gate.
 - `persistence/LESSONS-LEARNED.md`
 <!-- curatormd-v2:block-sha256:2ecd89222a115870d0d3b2c39fe78bf55f96320d297b8824ee4ccf3f0094d50d -->
 <!-- curatormd-v2:sde:55403b89f7d6ba14e4d9e1044d98aae478106ee6b3873361b38001160cee191a:end -->
+
+<!-- curatormd-v2:sde:b79d40cf16d54cb419ee77c66e64a2de49dd5d62eb4c0d425f2892812a2df875:start -->
+### Implement a complete fictional patient canon and elicitation\-based
+
+- SDE: `ef5ffdd8d05241baa2059b8bb1587b00`
+- Significance: 4 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T00:37:11+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `dd24f29f3dfb411fbc96f798eadace05`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `83ccef2a6e0a4211d39d6a6d7f7c167ba77d5db4bf9d1f030cfa35ead193b0f4`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `1c2feb72b0e95d050de8078e56fd45465592eb7da320e1f04cb417bdaf39f59b`
+- Supporting facts SHA-256: `661506f3d30ebbf6825f90889d38e3c19f9dac2f4e560a8d6c8e33fc46c00404`
+- Evidence state SHA-256: `a2ce31ae483f4399b75ca2a9ddb43620ac50fceb5545afbce54aa03719114dfd`
+- Destination baseline SHA-256: `6214f5925da201d2544f9f83732019bb0e065f55511c612d4dcfa810f8157ecd`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-15T23:28:32+07:00`
+- Successfully completed: `2026-12-15T23:33:59+07:00`
+- Problem / plan task: Implement a complete fictional patient canon and elicitation\-based answers for unmatched learner questions\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T00:37:11+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Implemented schema 11/patient\-scenario prompt v24 for a fully authored canon, including distinct identity/self\-description, baseline demeanor, and functional\-impact records\. Patient\-turn v18 receives the full canon and can answer unmatched questions consistently while preserving learner elicitation\.
+- Updated the strict patient\-profile catalog validator to accept the whole\-person inventory and assert parity with canonical runtime field lists; added schema, prompt, projection, and catalog regression coverage\.
+
+- Future utility: Use this record when extending patient profile fields, generation prompts, turn responses, and strict catalog parity so these contracts stay aligned\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:f70d516193b1aa2f16a2967a58bb17e92bed037e40a6734b5dbe26a7c4bda929 -->
+<!-- curatormd-v2:sde:b79d40cf16d54cb419ee77c66e64a2de49dd5d62eb4c0d425f2892812a2df875:end -->
+
+<!-- curatormd-v2:sde:d05ab673b143b6aa2d3beeaf246a2aaa21d8540a4f50734e7057da8b46eda336:start -->
+### Review and harden idempotency for GPTMD's main user\-facing
+
+- SDE: `c31966a075d74e0284378414bde1498e`
+- Significance: 4 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T00:42:00+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `1af125c78d9b4f5abe5ba8dbb31cde3a`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `20baec064e6787420f4b18cc867052e6955a4e815ace26a3d11d0dd7e295a2ec`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `a85c76d82973fe6298701c15e5ed01c6cc96debb484435b8f61750c9644e5da8`
+- Supporting facts SHA-256: `eed73725559480aa06d9337031135d9ebbb23b7dc00399ae8a5de4ba7131d86c`
+- Evidence state SHA-256: `598a4cd59b6c0c4adf6a578d59dde696950a0e8df172e9f7a6193e8b378c2010`
+- Destination baseline SHA-256: `1c6e03de1d1236c3d6435e22080d6784ba64e104a1d9ee476b030b9d82002dfa`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-15T23:34:53+07:00`
+- Successfully completed: `2026-12-15T23:51:27+07:00`
+- Problem / plan task: Review and harden idempotency for GPTMD's main user\-facing operations so retries do not duplicate side effects or lose the original result\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T00:42:00+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Closed a browser retry gap in session creation: the opaque Idempotency\-Key now survives a page reload in per\-tab sessionStorage, is reused by a fresh API composable after a lost response, and is removed after a valid create response\. If browser storage is unavailable, same\-page retries retain the existing in\-memory key\. Regression coverage exercises the fresh\-composable retry\.
+
+- Future utility: Use this when changing session creation, browser reload/recovery, and retry behavior; the server scopes hashed keys to owner identity and rejects changed requests under an existing key\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:b1108c5d286c21f77fddc57ff8c4e3bbbc272a07b799e37bbf2afb43173d29bb -->
+<!-- curatormd-v2:sde:d05ab673b143b6aa2d3beeaf246a2aaa21d8540a4f50734e7057da8b46eda336:end -->
+
+<!-- curatormd-v2:sde:695dcf643d90a914a4c35ad5d7404d99d7ad17a6fd76724f2836427d20f9e9f7:start -->
+### Review and harden GPTMD's browser microphone, cookie,
+
+- SDE: `4c1719f2f50d41d7b9b1c04da18b94d8`
+- Significance: 1 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T00:42:24+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `b0ff282f3c9c4edca7ab41babfb0132b`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `6741102c5711586abeed3e1dc81a4cb9be9eda58fa603c7fa3458b215ac5ff57`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `509d02826c5fcebfef1ddfcbe5e718ec8e1accf89b73ab3f9894d7eaa4ed88a6`
+- Supporting facts SHA-256: `0e27d90f082184a2c9ef2d87033ffcc3084e3a617a9e52c550595f52046002a3`
+- Evidence state SHA-256: `98b9a11daaa31276a212ffb12463fb5d86d98e3347855a797fe68f09548064de`
+- Destination baseline SHA-256: `ee96fdbfe347d526ac24ab37eb931c23596890dd3395f053e7047e0c46402ec4`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-15T23:51:55+07:00`
+- Successfully completed: `2026-12-15T23:53:59+07:00`
+- Problem / plan task: Review and harden GPTMD's browser microphone, cookie, and local\-storage behavior so user permissions and browser restrictions are handled clearly without breaking transcript access or retry recovery\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T00:42:24+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Verified browser permission/storage boundaries and added regression coverage for storage denial: microphone access is requested only after explicit transcription consent; denial, missing\-device, and unavailable\-device paths retain transcript access; theme preference uses a cookie; the app does not request persistent browser storage or put account/encounter content in localStorage\. The opaque session retry key is confined to sessionStorage, and storage exceptions retain same\-page retry behavior\.
+
+- Future utility: Consult this when changing encounter preflight, mic permissions, theme cookies, or browser\-side retry state; the app intentionally avoids storing account and encounter records in localStorage\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:1c76d127891de21524da10ef967390eca06acfd439c5dd5fd31b52a6656f74fe -->
+<!-- curatormd-v2:sde:695dcf643d90a914a4c35ad5d7404d99d7ad17a6fd76724f2836427d20f9e9f7:end -->
+
+<!-- curatormd-v2:sde:3cdbbca373a24e25b27f3bc8856809551cbc2f328dbfc3391603a61d6277ba4b:start -->
+### Review and harden GPTMD learner/patient turn\-taking so input
+
+- SDE: `e90b08fc08994bf59cdca166213f3bb9`
+- Significance: 1 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T01:10:31+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `93e92c5b1ee34b7fba657534eb3874a0`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `50a2a9fc81c0d81ef1e0a512e34e7ca901f4a46ac44b5db661825bbbe84359e8`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `67e3659b7dc61967e66846c707b7654c88965526d001d5d49d6cf45e69b333af`
+- Supporting facts SHA-256: `b4d3e7f2091797da3495d2006bc33b5f5c45335606dda8231b2e482dfe6dee9f`
+- Evidence state SHA-256: `00375d36a14a490b0048c4dbc688694fa655cb9ec35c24ff6e905352d58a19d1`
+- Destination baseline SHA-256: `def41727a42dd5bd3bcd74cce6b110861edfc173c4372eaab4d68844350a8f4e`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-15T23:54:46+07:00`
+- Successfully completed: `2026-12-15T23:59:01+07:00`
+- Problem / plan task: Review and harden GPTMD learner/patient turn\-taking so input is accepted only on the learner turn, patient responses do not overlap, and retries or interruptions preserve one coherent exchange\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T01:10:31+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Added a held\-response browser regression for turn\-taking\. It verifies the voice microphone track is disabled immediately after the finalized learner turn is dispatched, while the patient API response is still pending; existing pending\-state gates and retry identity remain in effect\. The shared VoiceTurnBuffer callback already stops recognition before dispatch, so no production behavior change was needed\.
+
+- Future utility: Use this test and the VoiceTurnBuffer handoff when modifying microphone turn\-taking, pending request handling, or patient response playback\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:a9c56ecbd2c642e132ea496de622d1f2108aae1a162e9240ed7bf171b79228ce -->
+<!-- curatormd-v2:sde:3cdbbca373a24e25b27f3bc8856809551cbc2f328dbfc3391603a61d6277ba4b:end -->
+
+<!-- curatormd-v2:sde:caa37d682da0c56d13850e2ac10a0d011e9c214ac0f817c8dcd4024f7a43b73e:start -->
+### Review and harden the patient scenario creation pipeline
+
+- SDE: `74d7c94bc5364b9282e09ab5cc676213`
+- Significance: 4 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T01:11:21+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `945f3750ea8b4c3490f0f6b8354ec1be`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `372d22b750cc00fa1edb12c6906e8b841a8b36da8ea8d91e1fb2289dee8d1732`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `54c4c0c3b8a15f3e45940bc641620fc273e8b703ef536fbefaf25e460cd3be87`
+- Supporting facts SHA-256: `be8d21e2ec0286a5aa36d3ce84ee2cf5a5ee0e82133d318315ba92a34f2232c8`
+- Evidence state SHA-256: `3bf0f75deef6606511680cb13a796f768d9016069887c9d86668d3e13f34b996`
+- Destination baseline SHA-256: `d469f7e8b09c5fbd4fdfa00e4e872f58cf7c66a39798a2ab9de95402a9861458`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-15T23:59:31+07:00`
+- Successfully completed: `2026-12-16T00:19:33+07:00`
+- Problem / plan task: Review and harden the patient scenario creation pipeline for the educator\-approved whole\-person canon, consistent scenario\-specific cultural/context fields, and reliable generated\-profile validation\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T01:11:21+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- OpenAI scenario generation now validates provider output against the schema pinned to the requested prompt version, so incomplete v23 output cannot pass as v24; added retry regression coverage and made legacy fixtures match their pinned schema\.
+
+- Future utility: Use when changing prompt\-version dispatch, generated\-profile validation, or legacy scenario compatibility\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:9a8a93d2a655a4b81c7bea34f519cf0f410bc05b38e90caacde3f017b25d81b9 -->
+<!-- curatormd-v2:sde:caa37d682da0c56d13850e2ac10a0d011e9c214ac0f817c8dcd4024f7a43b73e:end -->
+
+<!-- curatormd-v2:sde:204a4636d690a9cc43d176f8f06dfa89ec70b813ce22c09cae8b308aa46b2cac:start -->
+### Review and harden maintenance of generated patient scenarios
+
+- SDE: `6c0c9d125694420597d34d5b03eb0060`
+- Significance: 4 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T01:12:28+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `799fb9e4b38644f5a425ac733a63717f`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `bc6bcb67f4e009303b334920806c869d0ccb2263104bd27f3b3a80226c1cdaa7`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `d1c34f2f97de0f7adbf7c32d4bd0eec72dbf8b1b0bc58175eb373b02141d2f39`
+- Supporting facts SHA-256: `2ec04fd41ab2b06bebd32ec63172026e72bd697fbb90337506c07618e622171c`
+- Evidence state SHA-256: `792aa7416f38f97f74beade6993c1e3ba6ed9e2d904e8feb4b0101f5106fa384`
+- Destination baseline SHA-256: `0bca4f679eca255eca4d770d9494368d7e8d81c9fa61f16b2f094d5a80071928`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-16T00:22:11+07:00`
+- Successfully completed: `2026-12-16T00:36:59+07:00`
+- Problem / plan task: Review and harden maintenance of generated patient scenarios so the complete fictional canon remains consistent across session persistence, versioning, retries, and retrieval\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T01:12:28+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- PostgreSQL\-to\-Redis scenario recovery now checks that saved prompt, schema, and policy pins are supported and compatible before parsing or restoring the private profile, matching the setup\-time gate; added a regression that rejects mismatched pins before Redis restore\.
+
+- Future utility: Use when changing scenario recovery, schema migrations, or prompt/schema version compatibility\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:97458bc738595905015385d06852a3a048d93d0a258baf5f4e040d108d832b5b -->
+<!-- curatormd-v2:sde:204a4636d690a9cc43d176f8f06dfa89ec70b813ce22c09cae8b308aa46b2cac:end -->
+
+<!-- curatormd-v2:sde:ed843d2e8e6efc372dc7b4e4ca043eba6b8773e213708034f9a4d2c6f8b0f81f:start -->
+### Ensure fictional patient replies express each scenario's complete
+
+- SDE: `3d5d0eaad2d346d8af089765bf035c75`
+- Significance: 4 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T01:13:12+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `f526f4d8a3064b7bb6fcc701160f6593`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `54e912847a351eac5ce1c35e44a645805c999ab06359ee30e74c262be766c3f0`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `2371795ae89b8206993d4154cbfc6e748ef6cdccbf204bcc51b416d25834e208`
+- Supporting facts SHA-256: `860d711cd6d64ea97e4b09fda26237fe20f063694d56cfcb6b5ac9cbf9bc5b59`
+- Evidence state SHA-256: `e8891d24e6b35e7f680dbd2bbfc67844715b081954a072fd4783c66dde75e4b7`
+- Destination baseline SHA-256: `e94ed7201f5ac837e4f726ea33107a71fb16a732d3e9120aaaf10b8a32278b52`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-16T00:37:46+07:00`
+- Successfully completed: `2026-12-16T00:52:25+07:00`
+- Problem / plan task: Ensure fictional patient replies express each scenario's complete private canon and individualized response style consistently across learner turns, including novel questions and sensitive topics\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T01:13:12+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Anthropic patient turns pinned to v18 now receive the complete patient\-known history, patient beliefs, and pain canon like OpenAI turns, so unmatched questions can use the profile totality\. Matched\-topic summaries remain scoped to the latest question, clinician\-only diagnosis/exam/test data stay excluded, and older pinned prompts retain their prior projection\.
+
+- Future utility: Use when updating current patient\-turn prompts, provider projections, or profile\-grounded answers to unmatched learner questions\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:d434130f3dc8df469bd42cbece4e48211c2427a01dafe28b5b94bf29fce2df93 -->
+<!-- curatormd-v2:sde:ed843d2e8e6efc372dc7b4e4ca043eba6b8773e213708034f9a4d2c6f8b0f81f:end -->
