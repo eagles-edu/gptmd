@@ -51,6 +51,15 @@ First verify the actual record counts and schema from the files. Report counts a
 
 The cleaned input contains 138 records: 130 disorder records and 8 routine-care service records. Its `catalog_counts.condition_records` field currently reports 138, so report that field alongside the independently counted disorder/service split rather than repeating it as a disorder-only count. Build 12 disorder-family packs and 8 routine-care service packs. This is an editorial routing map for review, not a clinical taxonomy or a set of approved rules. Keep every input label and link each record to exactly one primary family; add cross-cutting tags where a case spans families. Do not use modeled clinic probabilities as clinical indications or sum them across overlapping contexts.
 
+### Crosswalk audit (2026-12-19)
+
+- Independent counts: cleaned catalog 138 records (130 disorders, 8 routine-care services); modeled catalog 138 records with the same labels; older `obgyn-disorders.reference.json` has the same 130 disorder labels, while the cleaned catalog adds the 8 routine-care services.
+- The family map contains each of the 130 cleaned disorder labels exactly once across 12 packs, with no extra or duplicate labels. Its 8 numbered service packs match the 8 routine-care records exactly.
+- The legacy `docs/obgyn disirders.md` has 113 labels, no duplicates, and maps to 113 cleaned disorder records. The other 17 cleaned disorder records absent from that legacy list are: Uterine fibroids; Pelvic inflammatory disease; Urinary tract infections; Cervicitis; Abnormal Pap smear; Cervical polyps; Chronic urinary tract infections; Interstitial cystitis; Urinary retention; Pelvic floor disorders; Vaginal prolapse; Dermoid cyst; Fitz-Hugh–Curtis syndrome; Vaginismus; Vaginal cysts; Premenstrual syndrome (PMS); and Trichomoniasis. The legacy label “Polyendocrine metabolic ovarian syndrome (PMOS)” maps through the input alias to “Polycystic ovary syndrome (PCOS)”; it is not a separate record.
+- No clinical indication, office-visit order, exam, result, or score is inferred from this editorial crosswalk. The raw modeled probability fields remain sampling metadata only.
+
+The selected family has a separate [contraception educator decision pack](educator-decision-pack-contraception.md). It presents source-traceable candidate decisions and leaves the scenario variant, patient facts, allowed actions, seeded results, exam rules, and rubric approval unfilled.
+
 ### Disorder families
 
 1. **Menstrual bleeding and uterine disorders (12):** Abnormal uterine bleeding; Adenomyosis; Amenorrhea; Asherman syndrome (intrauterine adhesions); Heavy menstrual bleeding; Menstrual cramps; Postmenopausal bleeding; Premenstrual syndrome (PMS); Uterine fibroids; Uterine isthmocele; Uterine polyps; Vaginal bleeding. Pack emphasis: bleeding-pattern and pregnancy-context case framing; age- and history-dependent candidate evaluation; source-defined urgent bleeding and follow-up; avoid turning illustrative diagnostics into a universal panel.
