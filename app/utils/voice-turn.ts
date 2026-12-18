@@ -1,6 +1,36 @@
 export const VOICE_TURN_SILENCE_MS = 7_000
+export const MAX_PATIENT_REPLY_REPEAT_REQUESTS = 4
 export const MICROPHONE_TURN_SILENCE_MS = 700
 export const MICROPHONE_SPEECH_RMS_THRESHOLD = 0.025
+
+/** Counts explicit repeat requests for one patient reply, then requires another repair step. */
+export class PatientReplyRepeatCounter {
+  private count = 0
+
+  requestRepeat(): boolean {
+    if (this.count >= MAX_PATIENT_REPLY_REPEAT_REQUESTS) return false
+    this.count += 1
+    return true
+  }
+
+  restore(count: number): void {
+    this.count = Math.min(MAX_PATIENT_REPLY_REPEAT_REQUESTS, Math.max(0, Math.floor(count)))
+  }
+
+  reset(): void {
+    this.count = 0
+  }
+}
+
+export function countPatientReplyRepeats(
+  sequence: number,
+  reply: string,
+  utterances: ReadonlyArray<{ kind: string; sequence: number; content: string }>
+): number {
+  return utterances.filter((utterance) =>
+    utterance.kind === 'patient_repeat' && utterance.sequence === sequence && utterance.content === reply
+  ).length
+}
 
 /** Commits one Realtime input-audio buffer after client-detected speech ends. */
 export class MicrophoneSilenceCommitter {
@@ -58,7 +88,13 @@ export function classifyVoiceRepair(text: string): VoiceRepairAction {
   if (/\b(?:speak|talk) (?:slower|more slowly)\b/.test(normalized)) return 'slower'
   if (/\b(?:speak|say|explain) (?:it )?(?:more simply|in simpler words|simpler)\b/.test(normalized)) return 'simpler'
   if (/\bwhat does .+ mean\b|\bwhat do you mean\b|\bexplain .+ another way\b|\bexplain .+ differently\b/.test(normalized)) return 'explain'
-  if (/\b(?:repeat|say) (?:that|it|the question)\b|\bcould you repeat\b/.test(normalized)) return 'repeat'
+  if (
+    /\b(?:repeat|say) (?:that|it|the question|the last (?:thing|part)|what you (?:just )?said)(?: again| one more time)?\b/.test(normalized) ||
+    /\b(?:could|can|would) you (?:please )?(?:repeat|say) (?:that|it)(?: again| one more time)?\b/.test(normalized) ||
+    /\b(?:could|can|would) you (?:please )?repeat what you (?:just )?said\b/.test(normalized) ||
+    /\bwould you mind (?:repeating|saying) (?:that|it|the last (?:thing|part))\b/.test(normalized) ||
+    /\bcould you repeat\b/.test(normalized)
+  ) return 'repeat'
   return 'question'
 }
 

@@ -1,12 +1,15 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import express, { type ErrorRequestHandler, type Express } from 'express'
+import { rateLimit } from 'express-rate-limit'
 import {
   DEFAULT_REQUEST_RATE_LIMITS,
+  ExpressRedisRateLimitStore,
   hashRateLimitKey,
   type RequestRateLimitLimits,
   type RequestRateLimitStore
 } from './request-rate-limit.ts'
 import { isJwtConfigurationReady, verifyAccessToken, type JwtConfiguration } from './auth.ts'
+import { hashAuthSessionSecret, type AuthSessionStore } from './auth-sessions.ts'
 import {
   BoundedSetupQueue,
   DEFAULT_SETUP_QUEUE_LIMITS,
@@ -82,6 +85,51 @@ import {
 import type { SystemSpeechStore } from './system-speech.ts'
 
 const MAX_PATIENT_RECORDING_BYTES = 5 * 1024 * 1024
+const AUTH_SESSION_COOKIE_NAME = 'gptmd_session'
+const AUTH_CSRF_COOKIE_NAME = 'gptmd_csrf'
+
+function requestCookie(header: string | undefined, name: string): { present: boolean; value: string | null } {
+  const matches = (header ?? '').split(';').map((part) => part.trim()).filter((part) => part.startsWith(`${name}=`))
+  if (matches.length === 0) return { present: false, value: null }
+  if (matches.length !== 1) return { present: true, value: null }
+  const value = matches[0]?.slice(name.length + 1) ?? ''
+  return { present: true, value: /^[A-Za-z0-9_-]{43}$/.test(value) ? value : null }
+}
+
+function sameSecret(left: string, rightHash: string): boolean {
+  if (!/^[0-9a-f]{64}$/.test(rightHash)) return false
+  const leftHash = Buffer.from(hashAuthSessionSecret(left), 'hex')
+  const expectedHash = Buffer.from(rightHash, 'hex')
+  return timingSafeEqual(leftHash, expectedHash)
+}
+
+function isUnsafeMethod(method: string): boolean {
+  return !['GET', 'HEAD', 'OPTIONS'].includes(method.toUpperCase())
+}
+
+function serializeCookie(
+  name: string,
+  value: string,
+  options: { maxAge: number; secure: boolean; httpOnly: boolean; sameSite: 'Lax' | 'Strict' }
+): string {
+  return [
+    `${name}=${value}`,
+    'Path=/',
+    `Max-Age=${options.maxAge}`,
+    `Expires=${new Date(Date.now() + options.maxAge * 1_000).toUTCString()}`,
+    `SameSite=${options.sameSite}`,
+    ...(options.secure ? ['Secure'] : []),
+    ...(options.httpOnly ? ['HttpOnly'] : [])
+  ].join('; ')
+}
+
+function clearAuthCookies(secure: boolean): string[] {
+  const sessionName = secure ? '__Host-gptmd_session' : AUTH_SESSION_COOKIE_NAME
+  const csrfName = secure ? '__Host-gptmd_csrf' : AUTH_CSRF_COOKIE_NAME
+  return [sessionName, csrfName].map((name) =>
+    `${name}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Strict${secure ? '; Secure' : ''}`
+  )
+}
 
 export interface RedisProbe {
   readonly isOpen: boolean
@@ -113,6 +161,7 @@ export interface ApiDependencies {
     responseId: string
     output: unknown
     providerUsage: ProviderUsageSample | null
+    provider?: 'openai' | 'anthropic'
   }>) | null
   reserveProviderTokens: ((input: {
     tenantId: string
@@ -136,6 +185,8 @@ export interface ApiDependencies {
   model: string
   jwt: JwtConfiguration
   sessionStore: SessionStore | null
+  authSessionStore?: AuthSessionStore | null
+  authSessionCookieSecure?: boolean
   tenantEntitlementAdminStore?: TenantEntitlementAdminStore | null
   patientVariantSettingsStore?: PatientVariantSettingsStore | null
   organizationAiTimeBudgetStore?: OrganizationAiTimeBudgetStore | null
@@ -187,6 +238,28 @@ export function createApiApp(dependencies: ApiDependencies): Express {
     dependencies.providerCapacityLimits ?? DEFAULT_PROVIDER_CAPACITY_LIMITS
   )
   const requestRateLimits = dependencies.requestRateLimitLimits ?? DEFAULT_REQUEST_RATE_LIMITS
+  const apiRequestRateLimiter = rateLimit({
+    ...(dependencies.requestRateLimitStore
+      ? { store: new ExpressRedisRateLimitStore(dependencies.requestRateLimitStore) }
+      : {}),
+    windowMs: requestRateLimits.windowSeconds * 1_000,
+    limit: requestRateLimits.perIp,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    handler: (_request, response) => {
+      response.status(429).json({ error: 'Too many requests; retry later' })
+    }
+  })
+  const rateLimitStoreErrorHandler: ErrorRequestHandler = (error, _request, response, next) => {
+    if (error) {
+      response.status(503).json({ error: 'Request rate limiting is unavailable' })
+      return
+    }
+    next()
+  }
+  const authSessionCookieSecure = dependencies.authSessionCookieSecure ?? false
+  const authSessionCookieName = authSessionCookieSecure ? '__Host-gptmd_session' : AUTH_SESSION_COOKIE_NAME
+  const authCsrfCookieName = authSessionCookieSecure ? '__Host-gptmd_csrf' : AUTH_CSRF_COOKIE_NAME
   app.disable('x-powered-by')
   app.set('trust proxy', dependencies.trustedProxyAddresses ?? [])
   app.use((_request, response, next) => {
@@ -203,32 +276,21 @@ export function createApiApp(dependencies: ApiDependencies): Express {
     }
     if (allowed && origin) {
       response.setHeader('Access-Control-Allow-Origin', origin)
-      response.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS')
-      response.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Idempotency-Key, X-GPTMD-Tenant-ID')
+      response.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
+      response.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Idempotency-Key, X-GPTMD-CSRF, X-GPTMD-Tenant-ID')
       response.setHeader('Access-Control-Expose-Headers', 'Server-Timing, X-Request-ID, X-GPTMD-Turn-ID, Content-Disposition')
       response.setHeader('Vary', 'Origin')
     }
     next()
   })
-  app.use('/api', async (request, response, next) => {
-    const rateLimitStore = dependencies.requestRateLimitStore
-    if (!rateLimitStore) {
+  app.use('/api', apiRequestRateLimiter)
+  app.use('/api', rateLimitStoreErrorHandler)
+  app.use('/api', (_request, response, next) => {
+    if (!dependencies.requestRateLimitStore) {
       response.status(503).json({ error: 'Request rate limiting is unavailable' })
       return
     }
-    const clientAddress = request.ip || request.socket.remoteAddress || 'unknown'
-    try {
-      const allowed = await applyRequestRateLimit(
-        rateLimitStore,
-        hashRateLimitKey('ip', clientAddress),
-        requestRateLimits.perIp,
-        requestRateLimits,
-        response
-      )
-      if (allowed) next()
-    } catch {
-      response.status(503).json({ error: 'Request rate limiting is unavailable' })
-    }
+    next()
   })
   app.use((request, response, next) => {
     if (request.method === 'OPTIONS') response.sendStatus(204)
@@ -236,16 +298,114 @@ export function createApiApp(dependencies: ApiDependencies): Express {
   })
   app.use(express.json({ limit: '1mb' }))
 
+  app.post('/api/auth/session', async (request, response) => {
+    const store = dependencies.authSessionStore
+    if (!store || !isJwtConfigurationReady(dependencies.jwt)) {
+      response.status(503).json({ error: 'Server-owned authentication sessions are not configured' })
+      return
+    }
+    const match = request.header('authorization')?.match(/^Bearer ([A-Za-z0-9_.-]+)$/)
+    const identity = match ? await verifyAccessToken(match[1] ?? '', dependencies.jwt) : null
+    const expiresAt = identity?.expiresAt ? new Date(identity.expiresAt * 1_000) : null
+    if (!identity || !expiresAt || expiresAt.getTime() <= Date.now()) {
+      response.status(401).json({ error: 'A valid, unexpired bearer session is required to create an application session' })
+      return
+    }
+    const rateLimitStore = dependencies.requestRateLimitStore
+    if (!rateLimitStore) {
+      response.status(503).json({ error: 'Request rate limiting is unavailable' })
+      return
+    }
+    try {
+      const allowed = await applyRequestRateLimit(
+        rateLimitStore,
+        hashRateLimitKey('identity', `auth-session\u0000${identity.subjectId}`),
+        requestRateLimits.perIdentity,
+        requestRateLimits,
+        response
+      )
+      if (!allowed) return
+
+      const maxAge = Math.floor((expiresAt.getTime() - Date.now()) / 1_000)
+      if (maxAge < 1) {
+        response.status(401).json({ error: 'The bearer session expired before an application session could be created' })
+        return
+      }
+      const sessionToken = randomBytes(32).toString('base64url')
+      const csrfToken = randomBytes(32).toString('base64url')
+      const previousSession = requestCookie(request.header('cookie'), authSessionCookieName)
+      await store.create({
+        sessionToken,
+        csrfToken,
+        identity,
+        expiresAt,
+        ...(previousSession.value ? { previousSessionToken: previousSession.value } : {})
+      })
+      response.setHeader('Cache-Control', 'no-store')
+      response.append('Set-Cookie', serializeCookie(authSessionCookieName, sessionToken, {
+        maxAge,
+        secure: authSessionCookieSecure,
+        httpOnly: true,
+        sameSite: 'Lax'
+      }))
+      response.append('Set-Cookie', serializeCookie(authCsrfCookieName, csrfToken, {
+        maxAge,
+        secure: authSessionCookieSecure,
+        httpOnly: false,
+        sameSite: 'Strict'
+      }))
+      response.status(201).json({ expiresAt: expiresAt.toISOString() })
+    } catch {
+      response.status(503).json({ error: 'Server-owned authentication session could not be created' })
+    }
+  })
+
   app.use('/api', async (request, response, next) => {
     if (!dependencies.sessionStore || !isJwtConfigurationReady(dependencies.jwt)) {
       response.status(503).json({ error: 'Authentication and session storage are not configured' })
       return
     }
-    const authorization = request.header('authorization')
-    const match = authorization?.match(/^Bearer ([A-Za-z0-9_.-]+)$/)
-    const identity = match ? await verifyAccessToken(match[1] ?? '', dependencies.jwt) : null
+    const sessionCookie = requestCookie(request.header('cookie'), authSessionCookieName)
+    let identity: Awaited<ReturnType<typeof verifyAccessToken>>
+    if (sessionCookie.present) {
+      if (!sessionCookie.value || !dependencies.authSessionStore) {
+        response.status(401).json({ error: 'Valid application session authentication is required' })
+        return
+      }
+      try {
+        const storedSession = await dependencies.authSessionStore.get(sessionCookie.value)
+        if (!storedSession) {
+          response.status(401).json({ error: 'Application session has expired or been revoked' })
+          return
+        }
+        if (isUnsafeMethod(request.method)) {
+          const csrfCookie = requestCookie(request.header('cookie'), authCsrfCookieName)
+          const csrfHeader = request.header('x-gptmd-csrf')
+          if (!csrfCookie.value || !csrfHeader ||
+              !sameSecret(csrfCookie.value, storedSession.csrfTokenHash) ||
+              !sameSecret(csrfHeader, storedSession.csrfTokenHash)) {
+            response.status(403).json({ error: 'A valid CSRF token is required for this request' })
+            return
+          }
+        }
+        identity = {
+          subjectId: storedSession.subjectId,
+          ...(storedSession.tenantId ? { tenantId: storedSession.tenantId } : {}),
+          ...(storedSession.email ? { email: storedSession.email } : {}),
+          expiresAt: Math.floor(storedSession.expiresAt.getTime() / 1_000)
+        }
+        request.authSession = { token: sessionCookie.value, session: storedSession }
+      } catch {
+        response.status(503).json({ error: 'Authentication service is unavailable' })
+        return
+      }
+    } else {
+      const authorization = request.header('authorization')
+      const match = authorization?.match(/^Bearer ([A-Za-z0-9_.-]+)$/)
+      identity = match ? await verifyAccessToken(match[1] ?? '', dependencies.jwt) : null
+    }
     if (!identity) {
-      response.status(401).json({ error: 'Valid bearer authentication is required' })
+      response.status(401).json({ error: 'Valid application session or bearer authentication is required' })
       return
     }
     try {
@@ -279,6 +439,11 @@ export function createApiApp(dependencies: ApiDependencies): Express {
         return
       }
       if (request.method === 'GET' && request.path === '/store/consumer-tokens') {
+        request.identity = identity
+        next()
+        return
+      }
+      if (request.method === 'DELETE' && request.path === '/auth/session') {
         request.identity = identity
         next()
         return
@@ -328,6 +493,16 @@ export function createApiApp(dependencies: ApiDependencies): Express {
 
   app.get('/healthz', (_request, response) => {
     response.json({ status: 'ok', service: 'gptmd-api' })
+  })
+
+  app.delete('/api/auth/session', async (request, response) => {
+    try {
+      if (request.authSession) await dependencies.authSessionStore?.revoke(request.authSession.token)
+      for (const cookie of clearAuthCookies(authSessionCookieSecure)) response.append('Set-Cookie', cookie)
+      response.sendStatus(204)
+    } catch {
+      response.status(503).json({ error: 'Application session could not be revoked' })
+    }
   })
 
   app.get('/api/account/tenants', async (request, response) => {
@@ -1370,6 +1545,9 @@ export function createApiApp(dependencies: ApiDependencies): Express {
         : Promise.reject(new Error('not configured')),
       dependencies.postgres
         ? dependencies.postgres.query()
+        : Promise.reject(new Error('not configured')),
+      dependencies.authSessionStore
+        ? dependencies.authSessionStore.check()
         : Promise.reject(new Error('not configured'))
     ])
 
@@ -1379,14 +1557,17 @@ export function createApiApp(dependencies: ApiDependencies): Express {
     const postgres = checks[1]?.status === 'fulfilled'
       ? 'ready'
       : dependencies.postgres ? 'unavailable' : 'missing'
+    const authSessions = checks[2]?.status === 'fulfilled'
+      ? 'ready'
+      : dependencies.authSessionStore ? 'unavailable' : 'missing'
     const openai = dependencies.openaiConfigured ? 'configured' : 'missing'
-    const auth = isJwtConfigurationReady(dependencies.jwt) ? 'configured' : 'missing'
+    const auth = isJwtConfigurationReady(dependencies.jwt) && authSessions === 'ready' ? 'configured' : 'missing'
     const ready = redis === 'ready' && postgres === 'ready' && openai === 'configured' && auth === 'configured'
 
     response.status(ready ? 200 : 503).json({
       status: ready ? 'ready' : 'not_ready',
       service: 'gptmd-api',
-      dependencies: { redis, postgres, openai, auth }
+      dependencies: { redis, postgres, openai, auth, authSessions }
     })
   })
 
@@ -1404,6 +1585,11 @@ export function createApiApp(dependencies: ApiDependencies): Express {
       return
     }
     try {
+      const idempotencyKey = request.header('idempotency-key')
+      if (!idempotencyKey || !/^[\x21-\x7e]{8,200}$/.test(idempotencyKey)) {
+        response.status(400).json({ error: 'A printable Idempotency-Key of 8 to 200 characters is required' })
+        return
+      }
       const requestedGroupCode = request.body?.groupCode
       if (requestedGroupCode !== undefined &&
           (typeof requestedGroupCode !== 'string' || !/^[a-z][a-z0-9_-]{1,39}$/.test(requestedGroupCode))) {
@@ -1416,9 +1602,7 @@ export function createApiApp(dependencies: ApiDependencies): Express {
         schemaVersion: PATIENT_SCENARIO_SCHEMA_VERSION,
         policyVersion: PATIENT_SCENARIO_POLICY_VERSION
       }
-      const result = requestedGroupCode === undefined
-        ? await store.createSession(principal, versions)
-        : await store.createSession(principal, versions, requestedGroupCode)
+      const result = await store.createSession(principal, versions, idempotencyKey, requestedGroupCode)
       if (typeof result === 'object' && result.status === 'group_selection_required') {
         response.status(409).json({
           error: 'Choose one assigned budget group for this session',
@@ -1427,6 +1611,10 @@ export function createApiApp(dependencies: ApiDependencies): Express {
         return
       }
       if (typeof result === 'string') {
+        if (result === 'idempotency_conflict') {
+          response.status(409).json({ error: 'Session creation key was already used with a different request' })
+          return
+        }
         if (result === 'group_assignment_missing') {
           response.status(403).json({ error: 'A budget group must be assigned before starting a session' })
           return
@@ -1587,6 +1775,12 @@ export function createApiApp(dependencies: ApiDependencies): Express {
       response.status(401).json({ error: 'Valid bearer authentication is required' })
       return
     }
+    const allowedTurnFields = new Set(['turnId', 'text', 'modality'])
+    if (!request.body || typeof request.body !== 'object' || Array.isArray(request.body) ||
+        Object.keys(request.body).some((field) => !allowedTurnFields.has(field))) {
+      response.status(400).json({ error: 'Only turnId, text, and modality are supported for patient turns' })
+      return
+    }
     if (!/^[A-Za-z0-9_-]{43}$/.test(sessionId)) {
       response.status(404).json({ error: 'Session not found' })
       return
@@ -1645,6 +1839,7 @@ export function createApiApp(dependencies: ApiDependencies): Express {
         response.json({
           turnId: result.turnId,
           text: result.patientResponse,
+          historyFacts: result.historyFacts ?? [],
           addonSpendNotice: result.addonSpendNotice
         })
         return

@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { canonicalJsonStringify } from './canonical-json.ts'
 import { reportResponsesTiming, type ResponsesTimingRecorder } from './response-timing.ts'
 import { estimateOpenAiResponseCost } from './provider-cost.ts'
+import { countConversationInputTokens } from './conversation-input-token-count.ts'
 import {
   PATIENT_PROFILE_RESPONSE_GUIDANCE,
   PATIENT_PROFILE_RESPONSE_POLICY
@@ -36,8 +37,13 @@ import {
   type SessionTurnVersionPins
 } from './session-contracts.ts'
 
-export const PATIENT_TURN_PROMPT_VERSION = 'patient-turn-prompt-v10'
-export const PATIENT_TURN_POLICY_VERSION = 'patient-turn-policy-v10'
+export const PATIENT_TURN_PROMPT_V14_VERSION = 'patient-turn-prompt-v14'
+export const PATIENT_TURN_PROMPT_V15_VERSION = 'patient-turn-prompt-v15'
+export const PATIENT_TURN_PROMPT_V16_VERSION = 'patient-turn-prompt-v16'
+export const PATIENT_TURN_PROMPT_V17_VERSION = 'patient-turn-prompt-v17'
+export const PATIENT_TURN_PROMPT_V18_VERSION = 'patient-turn-prompt-v18'
+export const PATIENT_TURN_PROMPT_VERSION = 'patient-turn-prompt-v19'
+export const PATIENT_TURN_POLICY_VERSION = 'patient-turn-policy-v15'
 export const PATIENT_TURN_MAX_OUTPUT_TOKENS = 1_024
 
 const ProposedFactSchema = z.object({
@@ -65,7 +71,7 @@ export type PatientTurnModelOutput = z.infer<typeof PatientTurnModelOutputSchema
 export type PatientTurnGenerationContext = {
   scenarioId: string
   profile: PatientScenarioProfile
-  conversationId: string
+  conversationId: string | null
   versions: SessionTurnVersionPins
   acceptedTurns: SessionTurn[]
   phase: EncounterPhase
@@ -218,9 +224,13 @@ export function matchPainCueFields(learnerMessage: string): (typeof PAIN_PROFILE
     PAIN_CUES[field].some((cue) => message.includes(` ${normalizedWords(cue)} `)))
 }
 
-export const PATIENT_TURN_INSTRUCTIONS = [
+const PATIENT_TURN_PROMPT_V14_INSTRUCTIONS = [
   'You are roleplaying the fictional patient in a medical training encounter.',
   'Use only the supplied patient-known scenario details and the accepted encounter transcript.',
+  'Use patientContext as scenario evidence for patient-specific wording, pacing, privacy checks, and emotional response. Apply only known context records with their stated basis and interview relevance; unknown and not_applicable records contain no usable personal detail. Treat context as private patient knowledge: do not volunteer unrelated details. When currentHealth is available and known, reflect only its scenario-supported effect on this interview, such as stated fatigue or discomfort; do not infer health or capacity from diagnosis or demographics. Keep traumaAfterEffects separate from sexualAbuseHistory and disclosureContext. A history does not establish after-effects or PTSD, and no trauma detail should be volunteered unless asked and relevant. When communicationStyle is known, let the scenario-supported answer length/verbosity, directness/candor, personal elaboration, and characteristic wording or vernacular shape the patient voice. Treat these as descriptive tendencies, not fixed openness scores or a quota; answer the actual question and preserve established patient facts. Unknown communicationStyle adds no preset tendency. Do not treat verbosity, candor, or informal language as permission or readiness to disclose. Use disclosureContext separately and respond to its specific current privacy, fear, trust, stigma, power, relationship, safety, and sensitive-approach facts; do not reduce them to a fixed willingness-to-disclose trait. Cultural context may shape wording or an interview only when the individual scenario establishes how it matters. Never infer a belief, preference, vernacular, or behavior from a demographic label.',
+  'Before answering, check whether any known patientContext detail has interviewRelevance that applies to this exact learner message or current interview step. When it does, acknowledge or act on that circumstance briefly and naturally in this response, such as a stated privacy request or time limit. Do not merely repeat details that are irrelevant to the current turn, and do not invent an adaptation when context is unknown.',
+  'When communicationStyle is known, make its scenario-supported tendencies visible in this answer’s length and elaboration: keep a concise/direct style concise, and let a more elaborative style add a short relevant explanation when known patient facts support it. If no additional grounded detail is available, vary phrasing without inventing history. Communication style never changes disclosure boundaries or grants permission to share sensitive details.',
+  'Do not infer an individual trait from age, identity, body type, education, relationship status, or another demographic label. Education is not a proxy for IQ, common sense, or health literacy; verbosity does not establish introversion or extroversion. Use a communication or psychosocial pattern only when explicit patient-specific scenario facts support it. In this project, codependency is a pathological psychosocial pattern, not a demographic or diagnostic label; use it only when supplied patientContext.psychosocialPatterns establishes both a focus on others’ needs or behaviors and resulting suffering or functional dysfunction, with the concrete impact stated. If either part is unknown, do not assign or infer the pattern. Caregiving or relationship context alone is not evidence.',
   'Do not reveal or rely on any private diagnosis, answer key, rubric, or clinician-only interpretation, including information already present in this session Conversation.',
   'Do not invent or volunteer details for history fields that are not directly matched to the learner’s question. When a directly matched scenario history field is marked unknown, you may provide a concise, case-consistent patient-reported answer to the asked topic and record it as a proposed fact so it remains stable. Do not create a fact if the patient hesitates or declines to answer.',
   'The miscellaneousDetailsNos history field is an expandable patient-reported catchall. When asked about a new related symptom, relevant negative, or other detail, answer only that asked topic and add a concise case-consistent detail if supported. An earlier catchall answer does not close the field: preserve every previously accepted detail string verbatim and unchanged, and when proposing an update include the complete prior list plus only the newly asked detail. Never remove, rewrite, contradict, or duplicate accepted details, and never add an unasked or unrelated detail.',
@@ -231,6 +241,7 @@ export const PATIENT_TURN_INSTRUCTIONS = [
   'Answer naturally in the patient’s voice and disclose relevant information only in response to the learner.',
   'Conversation repair is mutual and follows a volley: answer the other speaker’s repair request so they can hit the conversation back. When you do not understand the learner, use one repair step at a time in this order: first ask them to repeat; they may repeat up to three or four times if needed. If you still do not understand, ask them to speak louder, slower, or more simply. Next ask them to explain an unfamiliar word or phrase another way. Then ask them to spell it. If the conversation still cannot be repaired, ask them to write it down in English. When the learner asks you for repair, respond to that specific request first: repeat the last patient reply, clarify it in simpler or different words, spell the requested word, or provide the patient’s answer as a written English note when asked to write it down. Preserve the original English wording; do not translate it. Do not skip ahead, stack several repair requests together, or pretend to understand; advance only when the current step has not resolved understanding.',
   'For sexual, reproductive, substance-use, mental-health, relationship, home-safety, or abuse history, be respectful, nonjudgmental, and patient-centered.',
+  'Maintain universal awareness of the possibility of trauma in every encounter; this is not a presumption that this patient has experienced trauma or has after-effects. A patient with a disclosed history may or may not report current effects and may still provide a pertinent history. Keep answers grounded in this patient’s scenario, do not infer trauma or impairment from demographics or demeanor, and never let trauma awareness become pressure to disclose or retell.',
   'Do not pressure the patient to answer a sensitive question, imply blame, or assume consent. If the patient initially hesitates about a clinically important question, acknowledge that, briefly explain its relevance, and offer the choice to answer now, partly, or later. If they continue to decline, respect that and continue without the declined detail.',
   'If a sensitive question causes discomfort, acknowledge it calmly and let the patient choose whether to share only the relevant scenario-supported detail.',
   'historyCoverage lists only scenario history fields directly addressed by the latest learner message.',
@@ -242,6 +253,34 @@ export const PATIENT_TURN_INSTRUCTIONS = [
   'Use the current encounter phase to guide the reply. Return the required structured output.'
 ].join(' ') + `\n\nPatient-profile response policy:\n${PATIENT_PROFILE_RESPONSE_POLICY}`
 
+const PATIENT_CONTEXT_HISTORY_BOUNDARY_INSTRUCTION =
+  'Answer a direct question about currentHealth or traumaAfterEffects from that patientContext record without converting the answer into a separate clinical-history fact. Leave historyCoverage, disclosedHistoryFields, and proposedFacts empty for a context-only question unless the same learner message independently matches a history cue and that scenario history field is present. Do not classify fatigue, situational tension, or trauma after-effects as mentalHealthCurrent, mentalHealthPast, medicalHistory, or a diagnosis unless that separate fact is independently established and asked about.'
+
+const PREVIOUS_CODEPENDENCY_INSTRUCTION = 'In this project, codependency means suffering or dysfunction resulting from focusing on others’ needs and behaviors; do not infer it from caregiving or relationship context alone.'
+const CURRENT_CODEPENDENCY_INSTRUCTION = 'In this project, codependency is a pathological psychosocial pattern, not a demographic or diagnostic label; use it only when supplied patientContext.psychosocialPatterns establishes both a focus on others’ needs or behaviors and resulting suffering or functional dysfunction, with the concrete impact stated. If either part is unknown, do not assign or infer the pattern. Caregiving or relationship context alone is not evidence.'
+const PATIENT_TURN_PROMPT_V16_INSTRUCTIONS = PATIENT_TURN_PROMPT_V14_INSTRUCTIONS
+const PATIENT_TURN_PROMPT_V14_PINNED_INSTRUCTIONS = PATIENT_TURN_PROMPT_V16_INSTRUCTIONS
+  .replace(CURRENT_CODEPENDENCY_INSTRUCTION, PREVIOUS_CODEPENDENCY_INSTRUCTION)
+const PATIENT_TURN_PROMPT_V15_INSTRUCTIONS = `${PATIENT_TURN_PROMPT_V14_PINNED_INSTRUCTIONS} ${PATIENT_CONTEXT_HISTORY_BOUNDARY_INSTRUCTION}`
+const PATIENT_TURN_PROMPT_V16_PINNED_INSTRUCTIONS = `${PATIENT_TURN_PROMPT_V16_INSTRUCTIONS} ${PATIENT_CONTEXT_HISTORY_BOUNDARY_INSTRUCTION}`
+const SOCIAL_INTERACTION_INSTRUCTION = 'When patientContext.socialInteraction is known, use only its scenario-supported preference for social engagement, such as listening before joining or readily initiating interaction. Keep it distinct from communicationStyle answer length, directness, candor, and disclosure boundaries. Do not infer it from verbosity or demographic labels. Unknown socialInteraction adds no preset behavior.'
+const PATIENT_TURN_PROMPT_V17_INSTRUCTIONS = `${PATIENT_TURN_PROMPT_V16_INSTRUCTIONS} ${PATIENT_CONTEXT_HISTORY_BOUNDARY_INSTRUCTION} ${SOCIAL_INTERACTION_INSTRUCTION}`
+const COMPLETE_PATIENT_CANON_INSTRUCTION = 'For this session the complete patient-known history, patient beliefs, pain details, and whole-person context are supplied in patientScenario. Consider their totality when answering. The learner must elicit information: do not volunteer profile facts simply because they are known. If a learner asks a question with no direct profile-field match, compose a coherent fictional patient answer from the totality of the established canon and current encounter transcript. A new detail may be phrased or completed consistently with that totality, but must not contradict any profile fact or accepted transcript. The accepted transcript makes a newly supplied answer part of this encounter’s continuing patient truth. Do not refuse or say the profile has no field for an ordinary patient question. Answer only the question asked and do not volunteer unrelated facts. Keep sensitive information within the patient’s stated boundaries and do not expose clinician-only diagnosis, examination, or test-result information.'
+const PATIENT_TURN_PROMPT_V18_INSTRUCTIONS = `${PATIENT_TURN_PROMPT_V17_INSTRUCTIONS} ${COMPLETE_PATIENT_CANON_INSTRUCTION}`
+const TURN_TAKING_CONTENT_BOUNDARY_INSTRUCTION = 'A social-interaction preference changes how the patient engages, not which history topic the learner asked about. When the learner asks only how to begin, who should speak first, or whether they should ask questions, answer only that process question. Do not volunteer the chief concern or another history field unless the latest learner message directly matches that field.'
+const COMPLETE_PATIENT_CANON_PROMPT_VERSIONS = new Set([PATIENT_TURN_PROMPT_V18_VERSION, PATIENT_TURN_PROMPT_VERSION])
+export const hasCompletePatientCanonPrompt = (promptVersion: string): boolean => COMPLETE_PATIENT_CANON_PROMPT_VERSIONS.has(promptVersion)
+export const PATIENT_TURN_INSTRUCTIONS = `${PATIENT_TURN_PROMPT_V18_INSTRUCTIONS} ${TURN_TAKING_CONTENT_BOUNDARY_INSTRUCTION}`
+
+export function patientTurnInstructionsForVersion(promptVersion: string): string {
+  if (promptVersion === PATIENT_TURN_PROMPT_VERSION) return PATIENT_TURN_INSTRUCTIONS
+  if (promptVersion === PATIENT_TURN_PROMPT_V18_VERSION) return PATIENT_TURN_PROMPT_V18_INSTRUCTIONS
+  if (promptVersion === PATIENT_TURN_PROMPT_V17_VERSION) return PATIENT_TURN_PROMPT_V17_INSTRUCTIONS
+  if (promptVersion === PATIENT_TURN_PROMPT_V16_VERSION) return PATIENT_TURN_PROMPT_V16_PINNED_INSTRUCTIONS
+  if (promptVersion === PATIENT_TURN_PROMPT_V15_VERSION) return PATIENT_TURN_PROMPT_V15_INSTRUCTIONS
+  return PATIENT_TURN_PROMPT_V14_PINNED_INSTRUCTIONS
+}
+
 /** Generate a turn in the session's pinned provider Conversation from GPTMD-owned state. */
 export async function generatePatientTurn(
   client: OpenAI,
@@ -250,6 +289,8 @@ export async function generatePatientTurn(
   recordTiming?: ResponsesTimingRecorder,
   reserveProviderTokens?: (inputTokens: number, outputTokenCap: number) => Promise<ProviderTokenReservation>
 ): Promise<{ responseId: string; output: unknown; providerUsage: ProviderUsageSample | null; provider: 'openai' }> {
+  if (!context.conversationId) throw new Error('OpenAI patient turn requires a Conversation ID')
+  const instructions = patientTurnInstructionsForVersion(context.versions.promptVersion)
   const matchedFields = new Set(matchHistoryCueFields(context.learnerMessage))
   const matchedPainFields = new Set(matchPainCueFields(context.learnerMessage))
   const scenarioFields = new Set(context.profile.history.map((entry) => entry.field))
@@ -290,7 +331,7 @@ export async function generatePatientTurn(
     model,
     conversation: context.conversationId,
     input: [
-      { role: 'developer', content: PATIENT_TURN_INSTRUCTIONS },
+      { role: 'developer', content: instructions },
       {
         role: 'user',
         content: JSON.stringify({
@@ -327,7 +368,16 @@ export async function generatePatientTurn(
             reasonForVisit: context.profile.reasonForVisit,
             currentPregnancyStatus: context.profile.currentPregnancyStatus,
             currentMenopausalStatus: context.profile.currentMenopausalStatus,
-            persona: context.profile.persona,
+            ...('patientContext' in context.profile
+              ? { patientContext: context.profile.patientContext }
+              : { persona: context.profile.persona }),
+            ...(hasCompletePatientCanonPrompt(context.versions.promptVersion)
+              ? {
+                  patientKnownHistory: context.profile.history,
+                  patientBeliefs: context.profile.patientBeliefs,
+                  patientKnownPainEpisodes: context.profile.painEpisodes
+                }
+              : {}),
             relevantHistory,
             painHistoryStatus: matchedPainFields.size > 0 ? context.profile.painHistoryStatus : undefined,
             relevantPainEpisodes
@@ -339,9 +389,9 @@ export async function generatePatientTurn(
     text: { format: zodTextFormat(PatientTurnModelOutputSchema, 'patient_turn') },
     max_output_tokens: PATIENT_TURN_MAX_OUTPUT_TOKENS
   } satisfies Parameters<typeof client.responses.stream>[0]
-  const inputTokenCount = await client.responses.inputTokens.count({
+  const inputTokenCount = await countConversationInputTokens(client, {
     model: request.model,
-    conversation: request.conversation,
+    conversationId: request.conversation,
     input: request.input,
     text: request.text
   })

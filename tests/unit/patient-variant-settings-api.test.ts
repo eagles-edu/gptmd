@@ -66,7 +66,7 @@ function approvedSettings(): PatientVariantSettings {
 }
 
 describe('patient variant settings contract', () => {
-  it('requires ten unique variant records and blocks approval until each profile is complete', () => {
+  it('requires ten unique variant records and permits voice-only approval without trait lists', () => {
     const draft = draftSettings()
     expect(PatientVariantSettingsSchema.safeParse(draft).success).toBe(true)
     expect(PatientVariantSettingsSchema.safeParse({
@@ -74,11 +74,15 @@ describe('patient variant settings contract', () => {
       variants: [...draft.variants.slice(1), draft.variants[1]]
     }).success).toBe(false)
 
-    const approval = PatientVariantSettingsSchema.safeParse({ ...draft, status: 'approved' })
-    expect(approval.success).toBe(false)
-    if (!approval.success) {
-      expect(approval.error.issues.some((issue) => issue.message.includes('educator-selected'))).toBe(true)
+    const approval = approvedSettings()
+    for (const variant of approval.variants) {
+      variant.variability.mood.allowedValues = []
+      variant.variability.maturity.allowedValues = []
+      variant.variability.verbosity.allowedValues = []
+      variant.variability.educationLevel.allowedValues = []
+      variant.variability.willingnessToDisclose.allowedValues = []
     }
+    expect(PatientVariantSettingsSchema.safeParse(approval).success).toBe(true)
   })
 
   it('requires distinct voices across approved portrait variants and accepts supported server speech', () => {
@@ -100,7 +104,7 @@ describe('patient variant settings contract', () => {
     expect(PatientVariantSettingsSchema.safeParse(serverVoice).success).toBe(false)
   })
 
-  it('applies only the selected approved variant and pins its voice snapshot deterministically', () => {
+  it('pins portrait voice settings but preserves scenario-authored persona traits', () => {
     const settings = approvedSettings()
     const profile = {
       dateOfBirth: '1990-02-01',
@@ -116,20 +120,19 @@ describe('patient variant settings contract', () => {
     const repeated = applyApprovedPatientVariantSettings(profile, asOf, 's'.repeat(43), settings)
 
     expect(first).toEqual(repeated)
-    expect(first.profile).toMatchObject({
-      diagnosis: 'Endometriosis',
-      persona: {
-        mood: 'mood-3039-average', maturity: 'maturity-3039-average',
-        verbosity: 'verbosity-3039-average', educationLevel: 'education-3039-average',
-        willingnessToDisclose: 'disclosure-3039-average'
-      }
-    })
+    expect(first.profile).toEqual(profile)
     expect(profile.persona.mood).toBe('generated mood')
     expect(first.presentationSettings).toEqual({
       variantKey: '3039-average', settingsRevision: 7, voiceProfileId: 'voice-3039-average',
       provider: 'browser-speech-synthesis', voiceId: 'voice-3039-average', locale: 'en-US',
       rate: 1.05, pitch: 0.95, volume: 0.8, fallbackVoiceId: 'fallback-3039-average'
     })
+
+    const differentDemographic = applyApprovedPatientVariantSettings({
+      ...profile, dateOfBirth: '1980-02-01', bodyType: 'heavy' as const
+    }, asOf, 's'.repeat(43), settings)
+    expect(differentDemographic.profile.persona).toEqual(profile.persona)
+    expect(differentDemographic.presentationSettings.variantKey).toBe('4049-heavy')
   })
 
   it('refuses to apply drafts to a generated patient', () => {

@@ -212,6 +212,19 @@
           </article>
           <p v-if="status === 'working' && profile" class="working-message">The patient is responding…</p>
         </div>
+        <details class="history-review" data-testid="history-review">
+          <summary>History shared so far <span>{{ historyFacts.length }} disclosed item{{ historyFacts.length === 1 ? '' : 's' }}</span></summary>
+          <p v-if="historyFacts.length === 0" class="history-review-empty">Patient-reported details will appear here after they are discussed.</p>
+          <section v-for="group in groupedHistoryFacts" :key="group.section" class="history-review-group">
+            <h2>{{ group.section }}</h2>
+            <dl>
+              <div v-for="fact in group.facts" :key="fact.factId">
+                <dt>{{ historyFieldLabel(fact.field) }}<small v-if="fact.painEpisodeId"> · {{ fact.painEpisodeId === 'pain-1' ? 'Pain episode 1' : 'Pain episode 2' }}</small></dt>
+                <dd>{{ historyValueLabel(fact.value) }}</dd>
+              </div>
+            </dl>
+          </section>
+        </details>
         <v-alert v-if="pendingLocalUtterances.length" class="api-error" type="warning" variant="tonal" role="status" aria-live="polite">
           {{ localUtteranceError || `${pendingLocalUtterances.length} voice transcript item${pendingLocalUtterances.length === 1 ? '' : 's'} still need saving.` }}
           <v-btn class="local-transcript-retry" variant="text" :disabled="savingLocalUtterances" @click="flushPendingLocalUtterances">
@@ -373,11 +386,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { BudgetGroupSelectionRequiredError, usePatientApi, type CurrentEncounterResult, type PatientProfile } from '../composables/usePatientApi'
-import type { AssessmentFields } from '../schemas/patient-api'
+import type { AssessmentFields, LearnerHistoryFact } from '../schemas/patient-api'
 import { observeAudioStream, streamAudioToMediaSource, supportsMediaSourceAudio, type MediaSourceAudioPlayback } from '../utils/media-source-audio'
 import { derivePatientPortraitPath } from '../utils/patient-portrait'
 import { resolvePatientVoice, waitForSpeechSynthesisVoices } from '../utils/patient-variant-voice'
-import { classifyVoiceRepair, isAssessmentTransitionCue, MicrophoneSilenceCommitter, shouldSpeakPatientReply, VoiceTurnBuffer } from '../utils/voice-turn'
+import { classifyVoiceRepair, countPatientReplyRepeats, isAssessmentTransitionCue, MicrophoneSilenceCommitter, PatientReplyRepeatCounter, shouldSpeakPatientReply, VoiceTurnBuffer } from '../utils/voice-turn'
 import { useGptmdAuth } from '../composables/useGptmdAuth'
 
 type EncounterStatus = 'idle' | 'creating' | 'preloading' | 'ready' | 'active' | 'working' | 'error'
@@ -425,6 +438,7 @@ const imageReady = ref(false)
 const roomEntered = ref(false)
 const question = ref('')
 const messages = ref<Message[]>([])
+const historyFacts = ref<LearnerHistoryFact[]>([])
 const pendingLocalUtterances = ref<PendingLocalUtterance[]>([])
 const localUtteranceError = ref('')
 const savingLocalUtterances = ref(false)
@@ -473,6 +487,7 @@ const ttsStartedAt = ref<number | null>(null)
 const ttsEndedAt = ref<number | null>(null)
 const lastPatientReply = ref('')
 const lastPatientTurnId = ref<string | null>(null)
+const patientReplyRepeatCounter = new PatientReplyRepeatCounter()
 const speechVolume = ref(0.78)
 const speechRate = ref(1)
 const patientPanel = ref<'interview' | 'chart'>('interview')
@@ -565,6 +580,29 @@ const turnStatusLabel = computed(() => {
   return statusLabel.value
 })
 
+const groupedHistoryFacts = computed(() => {
+  const groups = new Map<string, LearnerHistoryFact[]>()
+  for (const fact of historyFacts.value) {
+    const facts = groups.get(fact.section) ?? []
+    facts.push(fact)
+    groups.set(fact.section, facts)
+  }
+  return [...groups.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([section, facts]) => ({ section, facts }))
+})
+
+function historyFieldLabel(field: string): string {
+  return field
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/0-10/g, '0–10')
+    .replace(/^./, (character) => character.toLocaleUpperCase())
+}
+
+function historyValueLabel(value: LearnerHistoryFact['value']): string {
+  return Array.isArray(value) ? value.join(', ') : String(value)
+}
+
 const phaseLabel = computed(() => ({
   history: profile.value ? 'History taking' : 'Intake',
   assessment: 'Assessment',
@@ -626,9 +664,7 @@ async function checkMicrophoneAccess(): Promise<void> {
     for (const track of stream.getTracks()) track.stop()
     microphoneAccessGranted.value = true
   } catch (error) {
-    preflightError.value = error instanceof DOMException && error.name === 'NotAllowedError'
-      ? 'Microphone access was denied. Allow it in browser settings or choose Transcript mode.'
-      : `Microphone access is unavailable. Choose Transcript mode instead. ${readableError(error)}`
+    preflightError.value = microphoneAccessErrorMessage(error)
   } finally {
     checkingMicrophone.value = false
   }
@@ -788,9 +824,11 @@ async function startRealtimeTranscription(attempt: number): Promise<void> {
   if (!isCurrentAttempt() || !activeSessionId) return
   let stream: MediaStream | null = null
   let pendingPeer: RTCPeerConnection | null = null
+  let microphoneAcquired = false
   try {
     const localStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
     stream = localStream
+    microphoneAcquired = true
     if (!isCurrentAttempt()) {
       for (const track of localStream.getTracks()) track.stop()
       return
@@ -878,7 +916,9 @@ async function startRealtimeTranscription(attempt: number): Promise<void> {
     }, call.maxDurationSeconds * 1_000)
   } catch (error) {
     if (isCurrentAttempt()) {
-      fallbackToTranscript(error instanceof Error ? error.message : 'Live transcription is unavailable.')
+      fallbackToTranscript(microphoneAcquired
+        ? error instanceof Error ? error.message : 'Live transcription is unavailable.'
+        : microphoneAccessErrorMessage(error))
     } else {
       pendingPeer?.close()
       for (const track of stream?.getTracks() ?? []) track.stop()
@@ -948,12 +988,18 @@ async function flushAudioRecordingUploads(): Promise<void> {
 function waitForIceGathering(peer: RTCPeerConnection): Promise<void> {
   if (peer.iceGatheringState === 'complete') return Promise.resolve()
   return new Promise((resolve, reject) => {
-    const timeout = window.setTimeout(() => reject(new Error('The secure audio connection timed out.')), 8_000)
-    peer.addEventListener('icegatheringstatechange', () => {
+    const timeout = window.setTimeout(() => {
+      peer.removeEventListener('icegatheringstatechange', onStateChange)
+      reject(new Error('The secure audio connection timed out.'))
+    }, 8_000)
+    const onStateChange = () => {
       if (peer.iceGatheringState !== 'complete') return
       window.clearTimeout(timeout)
+      peer.removeEventListener('icegatheringstatechange', onStateChange)
       resolve()
-    }, { once: true })
+    }
+    peer.addEventListener('icegatheringstatechange', onStateChange)
+    onStateChange()
   })
 }
 
@@ -1056,8 +1102,13 @@ function clearPatientAudio(): void {
 function finishPatientPlayback(onPlaybackComplete?: () => void | Promise<void>): void {
   patientSpeaking.value = false
   status.value = 'active'
-  if (onPlaybackComplete) void Promise.resolve(onPlaybackComplete()).catch(() => undefined)
-  else scheduleVoiceRecognition()
+  if (onPlaybackComplete) {
+    void Promise.resolve(onPlaybackComplete())
+      .catch(() => undefined)
+      .finally(scheduleVoiceRecognition)
+  } else {
+    scheduleVoiceRecognition()
+  }
 }
 
 async function speakPatientReply(
@@ -1299,11 +1350,25 @@ async function handleVoiceUtterance(text: string, capturedAt: string): Promise<v
     stopVoiceConversation()
     return
   }
-  if (action === 'repeat' || action === 'louder' || action === 'slower') {
+  if (action === 'repeat') {
+    await saveLocalUtterance('repair', 'learner', text, capturedAt)
+    if (!lastPatientReply.value) {
+      repeatLastReply()
+      return
+    }
+    if (!patientReplyRepeatCounter.requestRepeat()) {
+      speechMessage.value = 'The patient has repeated that reply four times. Try asking them to speak louder, slower, or more simply, explain the phrase another way, spell it, or write it down.'
+      scheduleVoiceRecognition()
+      return
+    }
+    repeatLastReply()
+    return
+  }
+  if (action === 'louder' || action === 'slower') {
     await saveLocalUtterance('repair', 'learner', text, capturedAt)
     if (action === 'louder') speechVolume.value = 1
     if (action === 'slower') speechRate.value = 0.78
-    repeatLastReply(action === 'repeat' ? 'Repeating the last reply.' : action === 'louder' ? 'I’ll speak louder.' : 'I’ll speak more slowly.')
+    repeatLastReply(action === 'louder' ? 'I’ll speak louder.' : 'I’ll speak more slowly.')
     return
   }
   await submitQuestion(text, true, action === 'write-note', capturedAt)
@@ -1427,6 +1492,7 @@ function resetEncounterForNewVisit(): void {
   roomEntered.value = false
   question.value = ''
   messages.value = []
+  historyFacts.value = []
   pendingLocalUtterances.value = []
   localUtteranceError.value = ''
   retryableTurn.value = null
@@ -1452,6 +1518,7 @@ function resetEncounterForNewVisit(): void {
   assessmentError.value = ''
   lastPatientReply.value = ''
   lastPatientTurnId.value = null
+  patientReplyRepeatCounter.reset()
   patientPanel.value = 'interview'
 }
 
@@ -1528,10 +1595,16 @@ async function resumeCurrentEncounter(): Promise<void> {
     messages.value = restoredMessages
       .sort((left, right) => left.sequence - right.sequence || left.position - right.position)
       .map(({ message }) => message)
+    historyFacts.value = encounter.historyFacts
     pendingLocalUtterances.value = []
     localUtteranceError.value = ''
-    lastPatientReply.value = encounter.transcript.at(-1)?.patientResponse ?? ''
-    lastPatientTurnId.value = encounter.transcript.at(-1)?.turnId ?? null
+    const latestTurn = encounter.transcript.at(-1)
+    lastPatientReply.value = latestTurn?.patientResponse ?? ''
+    lastPatientTurnId.value = latestTurn?.turnId ?? null
+    const repeatCount = latestTurn
+      ? countPatientReplyRepeats(latestTurn.sequence, latestTurn.patientResponse, encounter.localUtterances)
+      : 0
+    patientReplyRepeatCounter.restore(repeatCount)
     if (!encounter.patient) {
       await preparePatientSession(encounter.sessionId)
       backendReady.value = true
@@ -1702,6 +1775,8 @@ async function submitQuestion(
     retryableTurn.value = null
     lastPatientReply.value = result.text
     lastPatientTurnId.value = result.turnId
+    patientReplyRepeatCounter.reset()
+    historyFacts.value = result.historyFacts
     appendTranscriptMessage({
       turnId: turn.turnId,
       role: 'patient',
@@ -1747,6 +1822,25 @@ function readableError(error: unknown): string {
     return 'The patient session or setup route is unavailable. Check the GPTMD API and confirm that its database migrations are applied.'
   }
   return message
+}
+
+function microphoneAccessErrorMessage(error: unknown): string {
+  const errorName = typeof error === 'object' && error !== null && 'name' in error && typeof error.name === 'string'
+    ? error.name
+    : ''
+  if (errorName === 'NotAllowedError') {
+    return 'Microphone access was denied. Allow it in browser settings or choose Transcript mode.'
+  }
+  if (errorName === 'NotFoundError') {
+    return 'No microphone was found. Connect or enable one, then try again or choose Transcript mode.'
+  }
+  if (errorName === 'NotReadableError' || errorName === 'AbortError') {
+    return 'The microphone could not start. Check whether another app is using it, then try again or choose Transcript mode.'
+  }
+  if (errorName === 'SecurityError') {
+    return 'Browser security settings blocked microphone access. Allow it in browser settings or choose Transcript mode.'
+  }
+  return `Microphone access is unavailable. Choose Transcript mode instead. ${readableError(error)}`
 }
 </script>
 
@@ -2169,6 +2263,68 @@ function readableError(error: unknown): string {
   margin: auto;
   max-width: 450px;
   text-align: center;
+}
+
+.history-review {
+  border: 1px solid var(--app-border-soft);
+  border-radius: 0.75rem;
+  margin: 0.25rem 0 1rem;
+  padding: 0.75rem 0.9rem;
+}
+
+.history-review summary {
+  color: var(--app-text-strong);
+  cursor: pointer;
+  font-weight: 700;
+  line-height: 1.5;
+}
+
+.history-review summary span {
+  color: var(--app-text-muted);
+  display: block;
+  font-size: 0.78rem;
+  font-weight: 500;
+}
+
+.history-review-empty {
+  color: var(--app-text-muted);
+  line-height: 1.5;
+  margin: 0.8rem 0 0;
+}
+
+.history-review-group h2 {
+  color: var(--app-text-strong);
+  font-size: 0.95rem;
+  margin: 1rem 0 0.45rem;
+}
+
+.history-review-group dl {
+  display: grid;
+  gap: 0.55rem;
+  margin: 0;
+}
+
+.history-review-group dl > div {
+  border-left: 3px solid var(--app-border);
+  padding-left: 0.65rem;
+}
+
+.history-review-group dt {
+  color: var(--app-text-muted);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.history-review-group dt small {
+  font-size: inherit;
+  font-weight: 500;
+}
+
+.history-review-group dd {
+  color: var(--app-text);
+  line-height: 1.45;
+  margin: 0.1rem 0 0;
+  overflow-wrap: anywhere;
 }
 
 .message {

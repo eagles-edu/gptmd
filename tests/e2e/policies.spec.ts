@@ -92,7 +92,9 @@ test('policy pages show bilingual current terms and footer navigation', async ({
 test('checkout collects digital-service details and opens the ACB2Pay sandbox handoff safely', async ({ page }) => {
   const submittedRequests: string[] = []
   page.on('request', (request) => {
-    if (request.method() !== 'GET') submittedRequests.push(`${request.method()} ${request.url()}`)
+    if (request.method() !== 'GET' && !new URL(request.url()).pathname.endsWith('/auth/session')) {
+      submittedRequests.push(`${request.method()} ${request.url()}`)
+    }
   })
 
   await page.setViewportSize({ width: 1440, height: 1000 })

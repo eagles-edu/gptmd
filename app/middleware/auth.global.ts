@@ -4,7 +4,7 @@ export default defineNuxtRouteMiddleware((to) => {
   const config = useRuntimeConfig()
   if (!config.public.supabaseUrl || !config.public.supabaseKey) return
 
-  const user = useSupabaseUser()
+  const { user } = useGptmdAuth()
   if (!user.value) {
     return navigateTo({ path: '/login', query: { redirect: to.fullPath } })
   }

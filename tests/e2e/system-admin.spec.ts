@@ -35,6 +35,7 @@ async function addAuthCookie(page: Page, baseURL: string, subject: string, email
     name: 'sb-localhost-auth-token',
     value: makeAuthCookie(subject, email),
     url: new URL(baseURL).origin,
+    httpOnly: true,
     sameSite: 'Lax'
   }])
 }
@@ -76,11 +77,13 @@ test('signed-in non-operator sees denial without platform controls', async ({ pa
   }))
   await addAuthCookie(page, baseURL!, 'learner-subject', 'learner@example.test')
 
-  const authReady = page.waitForResponse((response) => response.url().endsWith('/auth/v1/user'))
+  const authReady = page.waitForResponse((response) => response.url().endsWith('/auth/session'))
   await page.goto('/')
   await authReady
   await expect(page.getByRole('button', { name: 'Checking workspace…' })).toHaveCount(0)
+  const adminAuthReady = page.waitForResponse((response) => response.url().endsWith('/auth/session'))
   await page.goto('/system-admin')
+  await adminAuthReady
   await page.getByRole('button', { name: 'Refresh system status' }).click()
   await expect.poll(() => overviewRequests).toBeGreaterThan(0)
   await expect(page.getByRole('alert')).toContainText('not authorized')
@@ -120,11 +123,13 @@ test('allowlisted operator can inspect status/logs and submit confirmed fixed ac
   await addAuthCookie(page, baseURL!, subject, 'onlineadmin@eaglesvn.online')
   page.on('dialog', (dialog) => dialog.accept())
 
-  const authReady = page.waitForResponse((response) => response.url().endsWith('/auth/v1/user'))
+  const authReady = page.waitForResponse((response) => response.url().endsWith('/auth/session'))
   await page.goto('/')
   await authReady
   await expect(page.getByRole('button', { name: 'Checking workspace…' })).toHaveCount(0)
+  const adminAuthReady = page.waitForResponse((response) => response.url().endsWith('/auth/session'))
   await page.goto('/system-admin')
+  await adminAuthReady
   await page.getByRole('button', { name: 'Refresh system status' }).click()
   await expect(page.getByRole('status').filter({ hasText: 'Healthy' })).toBeVisible()
   await expect(page.getByRole('row', { name: /API active/ })).toBeVisible()

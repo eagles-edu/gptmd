@@ -34,7 +34,12 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium-preflight',
-      use: { ...devices['Desktop Chrome'] }
+      use: {
+        ...devices['Desktop Chrome'],
+        launchOptions: {
+          args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream']
+        }
+      }
     },
     {
       name: 'firefox-preflight',
@@ -63,7 +68,7 @@ export default defineConfig({
     }] : [])
   ],
   webServer: {
-    command: `env -u NO_COLOR NUXT_PUBLIC_SUPABASE_URL=https://localhost:${supabasePort} NUXT_PUBLIC_SUPABASE_KEY=preflight-test-anon-key node scripts/playwright-https-server.mjs ${httpsPort} ${appPort}`,
+    command: `env -u NO_COLOR NUXT_PUBLIC_API_BASE='' NUXT_PUBLIC_SUPABASE_URL=https://localhost:${supabasePort} NUXT_PUBLIC_SUPABASE_KEY=preflight-test-anon-key NUXT_API_INTERNAL_BASE=${appOrigin} node scripts/playwright-https-server.mjs ${httpsPort} ${appPort}`,
     reuseExistingServer: false,
     ignoreHTTPSErrors: true,
     url: appOrigin
