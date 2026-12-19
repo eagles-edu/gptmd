@@ -7,6 +7,7 @@
 - Keep durable knowledge concise, verified, and actionable. Put historical explanation in `HISTORY.md`.
 - Use the OpenAI developer documentation MCP server for OpenAI product, API, plugin, or Codex questions.
 - Never record credentials, tokens, private keys, connection strings, personal data, or raw transcripts.
+- For large local archives, use the configured Google Drive resumable uploader and verify remote size and checksum before deleting local sources. Preserve active sessions and operational data; never force-delete files held open or treat a successful upload request alone as proof of a recoverable archive.
 - Keep `.curatormd/native-inbox/` temporary and redacted. It is not canonical knowledge and must not be committed.
 - Use an absolute project root when calling CuratorMD. It must resolve to this Git worktree root and contain `persistence/`.
 - Every bug fix requires a regression test that fails for the original defect and passes for the repair. Cover behavior and the diagnostic or boundary that exposed it; do not settle for smoke tests.

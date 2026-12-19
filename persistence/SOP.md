@@ -82,6 +82,49 @@ git status --short
 The check suite is authoritative for this starter. Its build fails on warnings
 or errors so new diagnostics cannot pass unnoticed.
 
+## Offload large archives to Google Drive
+
+Use the host's resumable Drive uploader for files larger than the connected
+Drive upload tool's 100 MiB limit. It sends 8 MiB chunks through the Drive API,
+supports shared drives, and checks the returned SHA-256 checksum and destination
+folder before reporting success.
+
+The configured destination is the shared folder `breathing-room`
+(`1NpHBqqGEePUN9qXzFKZr5aAOVrVsAgu7`) in project
+`gen-lang-client-0161781905`. Run:
+
+```bash
+~/.local/bin/drive-resumable-upload /absolute/path/to/archive
+```
+
+Use `--folder FOLDER_ID` to select another folder. The command prints the Drive
+file ID, size, checksum, parent, and link only after the remote checksum matches
+the local file. A small test upload was verified against this shared folder and
+then deleted; do not leave verification artifacts in the destination.
+
+The uploader reads Application Default Credentials from gcloud. Drive API is
+enabled in the project, and the local ADC authorization was granted with the
+`cloud-platform` and `drive` scopes because the target is an existing shared
+folder. Never copy credential JSON, access tokens, or OAuth callback values into
+this repository, logs, or chat. If authorization must be renewed, use the local
+Desktop OAuth client JSON with:
+
+```bash
+gcloud auth application-default login \
+  --client-id-file="/path/to/local/desktop-client.json" \
+  --scopes=https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/drive
+```
+
+That command replaces the ADC file. Before renewal, preserve the existing ADC
+file with mode `600` in a private local backup; never commit the backup.
+
+For cleanup, inventory files and identify active or open sessions first. Archive
+only closed files, inspect the uploader's successful result, and independently
+confirm remote size and checksum before deleting any local source or staging
+archive. Keep the current session local. Do not prune active Playwright, UV,
+Hermes, or other runtime caches solely because they are large; inspect use and
+open-file references first.
+
 ## Inspect CuratorMD safely
 
 ```bash
