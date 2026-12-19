@@ -106,6 +106,13 @@ test('learner can download an available session archive from Account', async ({ 
       errorCode: null
     }] })
   }))
+  await page.route('**/api/account/practice-metrics', async (route) => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({ activity: {
+      totalSessions: 3, completedSessions: 2, cancelledSessions: 1,
+      failedSessions: 0, inProgressSessions: 0, lastActivityAt: '2026-10-15T10:00:00.000Z'
+    } })
+  }))
   await page.route('**/api/account/usage', async (route) => route.fulfill({
     status: 200,
     contentType: 'application/json',
@@ -167,6 +174,9 @@ test('learner can download an available session archive from Account', async ({ 
   await expect(navigation.getByRole('link', { name: 'Begin Visit' })).toBeVisible()
   await navigation.getByRole('link', { name: 'Account' }).click()
   await expect(page.getByRole('heading', { name: 'Downloads' })).toBeVisible()
+  await expect(page.getByText('3 practice visits')).toBeVisible()
+  await expect(page.getByText('2 completed · 1 cancelled · 0 setup failures · 0 in progress')).toBeVisible()
+  await expect(page.getByText('Session activity only. No performance score is calculated or shown.')).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Usage ledger' })).toBeVisible()
   await expect(page.getByRole('row', { name: /session-.*Patient response.*openai.*120/ })).toBeVisible()
   await expect(page.getByText('12,345 provider tokens this UTC month')).toBeVisible()
@@ -256,6 +266,13 @@ test('signed-in account workspace context carries through the home into Begin Vi
       periodStart: '2026-10-01T00:00:00.000Z', periodEnd: '2026-11-01T00:00:00.000Z',
       usage: { totalTokens: '0', responseCount: 0 }
     })
+  }))
+  await page.route('**/api/account/practice-metrics', async (route) => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({ activity: {
+      totalSessions: 0, completedSessions: 0, cancelledSessions: 0,
+      failedSessions: 0, inProgressSessions: 0, lastActivityAt: null
+    } })
   }))
   await page.route('**/api/account/usage-ledger', async (route) => route.fulfill({
     status: 200, contentType: 'application/json',

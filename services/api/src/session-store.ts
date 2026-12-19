@@ -182,8 +182,18 @@ export type LocalUtteranceResult = LocalTranscriptUtterance
 
 export type EngagementPulseResult = 'recorded' | 'ignored' | 'not_found'
 
+export type PracticeActivitySummary = {
+  totalSessions: number
+  completedSessions: number
+  cancelledSessions: number
+  failedSessions: number
+  inProgressSessions: number
+  lastActivityAt: string | null
+}
+
 export interface SessionStore {
   getActiveMemberships(subjectId: string): Promise<TenantMembership[]>
+  getPracticeActivitySummary(principal: AuthenticatedPrincipal): Promise<PracticeActivitySummary>
   consumeQuota(principal: AuthenticatedPrincipal, feature: QuotaFeature, sessionId?: string): Promise<StoreResult>
   createAudioTranscriptionGrant(
     principal: AuthenticatedPrincipal,
@@ -533,6 +543,37 @@ export function createPostgresSessionStore(
           ? { branding: { displayName: row.brand_name, logoPath: row.brand_logo_path } }
           : {})
       }))
+    },
+
+    async getPracticeActivitySummary(principal) {
+      const result = await pool.query<{
+        total_sessions: number
+        completed_sessions: number
+        cancelled_sessions: number
+        failed_sessions: number
+        in_progress_sessions: number
+        last_activity_at: Date | null
+      }>(
+        `SELECT count(*)::integer AS total_sessions,
+                count(*) FILTER (WHERE status = 'completed')::integer AS completed_sessions,
+                count(*) FILTER (WHERE status = 'cancelled')::integer AS cancelled_sessions,
+                count(*) FILTER (WHERE status = 'failed')::integer AS failed_sessions,
+                count(*) FILTER (WHERE status IN ('initializing', 'ready', 'active'))::integer AS in_progress_sessions,
+                max(updated_at) AS last_activity_at
+         FROM app_sessions
+         WHERE tenant_id = $1 AND subject_id = $2`,
+        [principal.tenantId, principal.subjectId]
+      )
+      const row = result.rows[0]
+      if (!row) throw new Error('Practice activity aggregate returned no row')
+      return {
+        totalSessions: row.total_sessions,
+        completedSessions: row.completed_sessions,
+        cancelledSessions: row.cancelled_sessions,
+        failedSessions: row.failed_sessions,
+        inProgressSessions: row.in_progress_sessions,
+        lastActivityAt: row.last_activity_at?.toISOString() ?? null
+      }
     },
 
     async consumeQuota(principal, feature, sessionId) {

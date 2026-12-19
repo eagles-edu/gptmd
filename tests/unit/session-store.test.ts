@@ -385,6 +385,34 @@ describe('tenant membership roles', () => {
     expect(insert[0]?.sql).toContain('ai_budget_group_code, ai_budget_department_code, ai_budget_department_assigned_at')
     expect(insert[0]?.values?.slice(9, 12)).toEqual(['gptreception', 'obgyn', createdAt])
   })
+
+  it('aggregates practice activity only for the authenticated learner workspace and subject', async () => {
+    const query = vi.fn().mockResolvedValue({ rows: [{
+      total_sessions: 7,
+      completed_sessions: 4,
+      cancelled_sessions: 1,
+      failed_sessions: 1,
+      in_progress_sessions: 1,
+      last_activity_at: new Date('2026-12-19T10:30:00.000Z')
+    }], rowCount: 1 })
+    const store = createPostgresSessionStore({ query } as unknown as Pool)
+
+    await expect(store.getPracticeActivitySummary(principal)).resolves.toEqual({
+      totalSessions: 7,
+      completedSessions: 4,
+      cancelledSessions: 1,
+      failedSessions: 1,
+      inProgressSessions: 1,
+      lastActivityAt: '2026-12-19T10:30:00.000Z'
+    })
+    expect(query).toHaveBeenCalledWith(
+      expect.stringMatching(/FROM app_sessions[\s\S]*WHERE tenant_id = \$1 AND subject_id = \$2/),
+      ['tenant-a', 'learner-a']
+    )
+    expect(query.mock.calls[0]?.[0]).toContain("status = 'completed'")
+    expect(query.mock.calls[0]?.[0]).toContain("status = 'cancelled'")
+    expect(query.mock.calls[0]?.[0]).toContain("status = 'failed'")
+  })
 })
 
 describe('strict patient scenario version', () => {

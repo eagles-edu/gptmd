@@ -73,7 +73,7 @@ describe('modernization checklist inventory', () => {
     const guide = await readFile(educatorGuideUrl, 'utf8')
     const disorderList = (await readFile(legacyDisorderListUrl, 'utf8')).trim().split('\n')
     const indexRows = index.split('\n')
-      .filter((line) => /^\| \d+ \|/.test(line))
+      .filter((line) => /^\| P?\d{2} \|/.test(line))
       .map((line) => line.split('|').map((cell) => cell.trim()))
     const disorderFamilies = [...guide.matchAll(/^\d+\. \*\*(.+?) \((\d+)\):\*\* (.+?) Pack emphasis:/gm)]
     const guideFamilyCounts = disorderFamilies.map(([, , count, records]) => ({
@@ -82,7 +82,9 @@ describe('modernization checklist inventory', () => {
     }))
     const guideDisorderAssignments = disorderFamilies.flatMap(([, , , records]) =>
       records!.split(';').map((name) => name.trim().replace(/\.$/, '')))
-    const serviceLabels = indexRows.filter((cells) => Number(cells[1]) >= 13).map((cells) => cells[2])
+    const serviceLabels = indexRows
+      .filter((cells) => Number(cells[1]?.replace(/^P/, '')) >= 13)
+      .map((cells) => cells[2])
     const serviceSection = guide.split('### Routine-care service families')[1]?.split('### Required contents of every family pack')[0] ?? ''
     const guideServiceLabels = [...serviceSection.matchAll(/^\d+\. \*\*(.+?):\*\*/gm)]
       .map(([, name]) => name!.trim())

@@ -133,8 +133,21 @@
       </section>
       <section class="status-card" aria-labelledby="metrics-title">
         <div class="card-heading"><span aria-hidden="true">↗</span><h2 id="metrics-title">Metrics</h2></div>
-        <p class="status-label">Not available</p>
-        <p>Practice activity and progress metrics will appear here.</p>
+        <template v-if="selectedRole === 'learner'">
+          <p v-if="practiceMetricsState === 'loading'" class="status-label">Loading practice activity…</p>
+          <template v-else-if="practiceMetrics">
+            <p class="status-label">{{ practiceMetrics.totalSessions }} practice visits</p>
+            <p>{{ practiceMetrics.completedSessions }} completed · {{ practiceMetrics.cancelledSessions }} cancelled · {{ practiceMetrics.failedSessions }} setup failures · {{ practiceMetrics.inProgressSessions }} in progress</p>
+            <p v-if="practiceMetrics.lastActivityAt" class="usage-period">Last activity: {{ formatArchiveDate(practiceMetrics.lastActivityAt) }}</p>
+            <p v-else class="usage-period">No practice activity has been recorded for this workspace.</p>
+            <p class="usage-period">Session activity only. No performance score is calculated or shown.</p>
+          </template>
+          <template v-else>
+            <p class="status-label">{{ practiceMetricsState === 'error' ? 'Practice activity unavailable' : 'Practice activity not loaded' }}</p>
+            <button v-if="selectedTenantId" type="button" class="retry-button" @click="loadPracticeMetrics">Refresh activity</button>
+          </template>
+        </template>
+        <p v-else>Practice activity is available in a learner workspace. Rubric-based scoring requires educator approval.</p>
       </section>
       <section class="status-card" aria-labelledby="downloads-title">
         <div class="card-heading"><span aria-hidden="true">↓</span><h2 id="downloads-title">Downloads</h2></div>
@@ -292,6 +305,14 @@ interface LearnerUsage {
   periodEnd: string
   usage: { totalTokens: string; responseCount: number }
 }
+interface PracticeActivityMetrics {
+  totalSessions: number
+  completedSessions: number
+  cancelledSessions: number
+  failedSessions: number
+  inProgressSessions: number
+  lastActivityAt: string | null
+}
 interface UsageLedgerEntry {
   occurredAt: string
   sessionId: string
@@ -329,6 +350,8 @@ interface ConsumerStorefront {
 const learnerUsage = ref<LearnerUsage | null>(null)
 const usageState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const usageMessage = ref('')
+const practiceMetrics = ref<PracticeActivityMetrics | null>(null)
+const practiceMetricsState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const usageLedger = ref<UsageLedgerEntry[]>([])
 const ledgerState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const tokenBuckets = ref<TokenBucket[]>([])
@@ -391,6 +414,7 @@ async function loadMemberships(): Promise<void> {
     await loadEntitlements()
     await loadArchives()
     await loadUsage()
+    await loadPracticeMetrics()
     await loadUsageLedger()
     await loadTokenBuckets()
   } catch {
@@ -442,6 +466,27 @@ async function loadUsage(): Promise<void> {
   } catch {
     usageState.value = 'error'
     usageMessage.value = 'Personal token usage could not be loaded. Try refreshing.'
+  }
+}
+
+async function loadPracticeMetrics(): Promise<void> {
+  if (selectedRole.value !== 'learner' || !selectedTenantId.value) {
+    practiceMetrics.value = null
+    practiceMetricsState.value = 'idle'
+    return
+  }
+  practiceMetrics.value = null
+  practiceMetricsState.value = 'loading'
+  try {
+    const config = useRuntimeConfig()
+    const result = await $fetch<{ activity: PracticeActivityMetrics }>(
+      `${String(config.public.apiBase).replace(/\/$/, '')}/api/account/practice-metrics`,
+      { headers: await useGptmdAuth().accessHeaders() }
+    )
+    practiceMetrics.value = result.activity
+    practiceMetricsState.value = 'ready'
+  } catch {
+    practiceMetricsState.value = 'error'
   }
 }
 
@@ -640,6 +685,7 @@ onMounted(() => {
 watch(selectedTenantId, () => { void loadEntitlements() })
 watch(selectedTenantId, () => { void loadArchives() })
 watch(selectedTenantId, () => { void loadUsage() })
+watch(selectedTenantId, () => { void loadPracticeMetrics() })
 watch(selectedTenantId, () => { void loadUsageLedger() })
 watch(selectedTenantId, () => { void loadTokenBuckets() })
 </script>

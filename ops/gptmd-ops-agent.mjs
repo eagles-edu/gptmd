@@ -9,6 +9,7 @@ const execFile = promisify(execFileCallback)
 const SERVICES = Object.freeze({
   web: 'gptmd-live-web.service',
   api: 'gptmd-live-api.service',
+  apiReplica: 'gptmd-live-api-replica.service',
   worker: 'gptmd-live-worker.service'
 })
 const SAFE_EVENTS = new Set([
@@ -71,12 +72,13 @@ async function readUnit(service) {
   const unit = SERVICES[service]
   const { stdout } = await execFile('/usr/bin/systemctl', [
     'show', unit, '--no-pager',
-    '--property=ActiveState,SubState,ActiveEnterTimestamp,NRestarts,MemoryCurrent,CPUUsageNSec'
+    '--property=LoadState,ActiveState,SubState,ActiveEnterTimestamp,NRestarts,MemoryCurrent,CPUUsageNSec'
   ], { timeout: 2_000, maxBuffer: 16_384 })
   const values = Object.fromEntries(stdout.trim().split('\n').map((line) => {
     const separator = line.indexOf('=')
     return separator < 0 ? ['', ''] : [line.slice(0, separator), line.slice(separator + 1)]
   }))
+  if (values.LoadState === 'not-found') return null
   const numberOrNull = (value) => value && /^\d+$/.test(value) ? Number(value) : null
   return {
     service,
@@ -107,7 +109,7 @@ async function executeRequest(request) {
     return { ok: false, error: 'invalid_request' }
   }
   if (request.action === 'overview') {
-    const units = await Promise.all(Object.keys(SERVICES).map(readUnit))
+    const units = (await Promise.all(Object.keys(SERVICES).map(readUnit))).filter(Boolean)
     return { ok: true, units, completedAt: new Date().toISOString() }
   }
   if (request.action === 'logs') {

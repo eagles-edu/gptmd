@@ -22,8 +22,10 @@ import {
   DEFAULT_PROVIDER_CAPACITY_LIMITS,
   ProviderCapacityFullError,
   ProviderCapacityTimeoutError,
+  ProviderCapacityUnavailableError,
   type ProviderCapacityLimits
 } from './provider-capacity.ts'
+import type { ProviderCapacityAdmissionStore } from './provider-capacity-store.ts'
 import {
   PATIENT_SCENARIO_POLICY_VERSION,
   PATIENT_SCENARIO_PROMPT_VERSION,
@@ -200,6 +202,7 @@ export interface ApiDependencies {
   sampleSystemResources?: () => unknown
   setupQueueLimits?: SetupQueueLimits
   providerCapacityLimits?: ProviderCapacityLimits
+  providerCapacityStore?: ProviderCapacityAdmissionStore | null
   recordSessionCommitTiming?: SessionCommitTimingRecorder
   allowedOrigins?: string[]
   trustedProxyAddresses?: string[]
@@ -235,7 +238,9 @@ export function createApiApp(dependencies: ApiDependencies): Express {
   const app = express()
   const setupQueue = new BoundedSetupQueue(dependencies.setupQueueLimits ?? DEFAULT_SETUP_QUEUE_LIMITS)
   const providerCapacity = new BoundedProviderCapacity(
-    dependencies.providerCapacityLimits ?? DEFAULT_PROVIDER_CAPACITY_LIMITS
+    dependencies.providerCapacityLimits ?? DEFAULT_PROVIDER_CAPACITY_LIMITS,
+    undefined,
+    dependencies.providerCapacityStore ?? null
   )
   const requestRateLimits = dependencies.requestRateLimitLimits ?? DEFAULT_REQUEST_RATE_LIMITS
   const apiRequestRateLimiter = rateLimit({
@@ -711,6 +716,26 @@ export function createApiApp(dependencies: ApiDependencies): Express {
       response.json({ archives: await store.listOwnedArchives(principal) })
     } catch {
       response.status(503).json({ error: 'Transcript archives could not be loaded' })
+    }
+  })
+
+  app.get('/api/account/practice-metrics', async (request, response) => {
+    const principal = request.principal
+    const store = dependencies.sessionStore
+    if (!principal || principal.role !== 'learner') {
+      response.status(403).json({ error: 'Learner role is required for personal practice activity' })
+      return
+    }
+    if (!store) {
+      response.status(503).json({ error: 'Practice activity reporting is unavailable' })
+      return
+    }
+    try {
+      const activity = await store.getPracticeActivitySummary(principal)
+      response.setHeader('Cache-Control', 'no-store, private')
+      response.json({ activity })
+    } catch {
+      response.status(503).json({ error: 'Practice activity could not be loaded' })
     }
   })
 
@@ -1301,53 +1326,59 @@ export function createApiApp(dependencies: ApiDependencies): Express {
         response.status(503).json({ error: 'The approved patient-speech voice is unavailable' })
         return
       }
-      const charge = await speechStore.chargeCharacters({
-        tenantId: principal.tenantId,
-        subjectId: principal.subjectId,
-        sessionIdHash: createHash('sha256').update(sessionId).digest('hex'),
-        turnIdHash: createHash('sha256').update(turnId).digest('hex'),
-        characters: characterCount
-      })
-      if (charge === 'disabled') {
-        response.status(503).json({ error: 'Server-generated speech is disabled by system policy' })
-        return
-      }
-      if (charge === 'quota_exceeded') {
-        response.status(429).json({ error: 'Monthly patient-speech character quota is exhausted' })
-        return
-      }
-      const audio = await synthesize({ text: turn.patientResponse, voice: voice as typeof OPENAI_SPEECH_VOICES[number] })
-      const recordAudio = await archiveStore?.hasAudioConsent(principal, sessionId) ?? false
-      const capturedChunks: Buffer[] = []
-      let capturedBytes = 0
-      response.setHeader('Cache-Control', 'no-store, private')
-      response.setHeader('Content-Type', 'audio/mpeg')
-      response.setHeader('X-Content-Type-Options', 'nosniff')
-      for await (const chunk of audio) {
-        if (response.destroyed) return
-        const buffer = Buffer.from(chunk)
-        if (recordAudio) {
-          capturedBytes += buffer.byteLength
-          if (capturedBytes > MAX_PATIENT_RECORDING_BYTES) throw new Error('recording_patient_audio_size_limit')
-          capturedChunks.push(buffer)
-        }
-        if (!response.write(buffer)) {
-          await new Promise<void>((resolve, reject) => {
-            response.once('drain', resolve)
-            response.once('close', resolve)
-            response.once('error', reject)
-          })
-        }
-      }
-      if (recordAudio) {
-        const result = await archiveStore?.saveAudioSegment(principal, {
-          sessionId, speaker: 'patient', recordingPart: 0, sequence: turn.sequence,
-          turnId, contentType: 'audio/mpeg', content: Buffer.concat(capturedChunks)
+      await providerCapacity.run('interactive', async () => {
+        const charge = await speechStore.chargeCharacters({
+          tenantId: principal.tenantId,
+          subjectId: principal.subjectId,
+          sessionIdHash: createHash('sha256').update(sessionId).digest('hex'),
+          turnIdHash: createHash('sha256').update(turnId).digest('hex'),
+          characters: characterCount
         })
-        if (result !== 'saved' && result !== 'duplicate') throw new Error('recording_patient_audio_persist_failed')
+        if (charge === 'disabled') {
+          response.status(503).json({ error: 'Server-generated speech is disabled by system policy' })
+          return
+        }
+        if (charge === 'quota_exceeded') {
+          response.status(429).json({ error: 'Monthly patient-speech character quota is exhausted' })
+          return
+        }
+        const audio = await synthesize({ text: turn.patientResponse, voice: voice as typeof OPENAI_SPEECH_VOICES[number] })
+        const recordAudio = await archiveStore?.hasAudioConsent(principal, sessionId) ?? false
+        const capturedChunks: Buffer[] = []
+        let capturedBytes = 0
+        response.setHeader('Cache-Control', 'no-store, private')
+        response.setHeader('Content-Type', 'audio/mpeg')
+        response.setHeader('X-Content-Type-Options', 'nosniff')
+        for await (const chunk of audio) {
+          if (response.destroyed) return
+          const buffer = Buffer.from(chunk)
+          if (recordAudio) {
+            capturedBytes += buffer.byteLength
+            if (capturedBytes > MAX_PATIENT_RECORDING_BYTES) throw new Error('recording_patient_audio_size_limit')
+            capturedChunks.push(buffer)
+          }
+          if (!response.write(buffer)) {
+            await new Promise<void>((resolve, reject) => {
+              response.once('drain', resolve)
+              response.once('close', resolve)
+              response.once('error', reject)
+            })
+          }
+        }
+        if (recordAudio) {
+          const result = await archiveStore?.saveAudioSegment(principal, {
+            sessionId, speaker: 'patient', recordingPart: 0, sequence: turn.sequence,
+            turnId, contentType: 'audio/mpeg', content: Buffer.concat(capturedChunks)
+          })
+          if (result !== 'saved' && result !== 'duplicate') throw new Error('recording_patient_audio_persist_failed')
+        }
+        if (!response.destroyed) response.end()
+      }, (waitMs) => appendServerTiming(response, 'patient_speech_capacity_wait', waitMs))
+    } catch (error) {
+      if (isProviderCapacityError(error)) {
+        providerCapacityResponse(response, 'Patient speech capacity is unavailable; retry with the same turnId.')
+        return
       }
-      if (!response.destroyed) response.end()
-    } catch {
       if (!response.headersSent) response.status(503).json({ error: 'Patient speech could not be generated' })
       else response.destroy()
     }
@@ -1496,16 +1527,21 @@ export function createApiApp(dependencies: ApiDependencies): Express {
       return
     }
     try {
-      const grant = await store.createAudioTranscriptionGrant(
-        principal, sessionId, 'gptmd-audio-transcription-v1'
-      )
-      if (typeof grant === 'string') {
-        if (grant === 'membership_missing') response.status(403).json({ error: 'Active tenant membership is required' })
-        else if (grant === 'entitlement_denied') response.status(403).json({ error: 'Tenant plan or audio privacy approval does not allow voice transcription' })
+      const preparedCall = await providerCapacity.run('interactive', async () => {
+        const grant = await store.createAudioTranscriptionGrant(
+          principal, sessionId, 'gptmd-audio-transcription-v1'
+        )
+        if (typeof grant === 'string') return { kind: 'denied' as const, result: grant }
+        const call = await dependencies.createTranscriptionCall!(sdpOffer)
+        return { kind: 'created' as const, grant, call }
+      }, (waitMs) => appendServerTiming(response, 'transcription_provider_capacity_wait', waitMs))
+      if (preparedCall.kind === 'denied') {
+        if (preparedCall.result === 'membership_missing') response.status(403).json({ error: 'Active tenant membership is required' })
+        else if (preparedCall.result === 'entitlement_denied') response.status(403).json({ error: 'Tenant plan or audio privacy approval does not allow voice transcription' })
         else response.status(429).json({ error: 'Monthly voice transcription allowance is exhausted' })
         return
       }
-      const call = await dependencies.createTranscriptionCall(sdpOffer)
+      const { grant, call } = preparedCall
       let closeUsageObserver: (() => Promise<void>) | null = null
       try {
         await store.recordAudioProviderSession(
@@ -1530,7 +1566,11 @@ export function createApiApp(dependencies: ApiDependencies): Express {
         answerSdp: call.answerSdp,
         maxDurationSeconds: 900
       })
-    } catch {
+    } catch (error) {
+      if (isProviderCapacityError(error)) {
+        providerCapacityResponse(response, 'Voice transcription capacity is unavailable; retry the consented connection.')
+        return
+      }
       response.status(503).json({ error: 'Voice transcription could not be authorized or initialized' })
     }
   })
@@ -2281,8 +2321,10 @@ function appendResponseTiming(
   appendServerTiming(response, metric, elapsedMs)
 }
 
-function isProviderCapacityError(error: unknown): error is ProviderCapacityFullError | ProviderCapacityTimeoutError {
-  return error instanceof ProviderCapacityFullError || error instanceof ProviderCapacityTimeoutError
+function isProviderCapacityError(error: unknown): error is
+ProviderCapacityFullError | ProviderCapacityTimeoutError | ProviderCapacityUnavailableError {
+  return error instanceof ProviderCapacityFullError || error instanceof ProviderCapacityTimeoutError ||
+    error instanceof ProviderCapacityUnavailableError
 }
 
 function providerCapacityResponse(

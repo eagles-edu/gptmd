@@ -2,7 +2,7 @@
   "catalogVersion": "obgyn-history-taking-prompts-v1",
   "source": {
     "file": "educator-input/obgyn_new_patient_interview_and_exam_english_corpus.md",
-    "sha256": "2c76aaf15931ef8d58579c2d1e35de48f49f9bdbe1fa822130f315e2adfb121c",
+    "sha256": "c132a076cfbf47063896fa180ffe07756726b7567bec49579d990b06d60ebdc6",
     "scope": "English-language patient-facing interview, exam, and repair prompts for communication practice"
   },
   "promptCount": 510,

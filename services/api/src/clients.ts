@@ -27,6 +27,7 @@ import {
   createRedisRequestRateLimitStore,
   type RequestRateLimitLimits
 } from './request-rate-limit.ts'
+import { createRedisProviderCapacityAdmissionStore } from './provider-capacity-store.ts'
 
 export function realtimeTranscriptionSessionConfig() {
   return {
@@ -459,6 +460,7 @@ export function createServiceClients(
       requestRateLimitLimits,
     trustedProxyAddresses,
       requestRateLimitStore: redisClient ? createRedisRequestRateLimitStore(redisClient) : null,
+      providerCapacityStore: redisClient ? createRedisProviderCapacityAdmissionStore(redisClient) : null,
       sessionStore: postgresPool
         ? createPostgresSessionStore(
             postgresPool,

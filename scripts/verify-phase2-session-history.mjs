@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer as createHttpsServer, request as httpsRequest } from 'node:https'
-import { createServer as createHttpServer } from 'node:http'
+import { createServer as createHttpServer, request as httpRequest } from 'node:http'
 import { readFile, readdir } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -14,6 +14,11 @@ import { parseEnv } from 'node:util'
 import { createApiApp } from '../services/api/src/app.ts'
 import { createRedisPatientStateStore } from '../services/api/src/patient-state-store.ts'
 import { createRedisRequestRateLimitStore, hashRateLimitKey } from '../services/api/src/request-rate-limit.ts'
+import { createRedisProviderCapacityAdmissionStore } from '../services/api/src/provider-capacity-store.ts'
+import {
+  DEFAULT_PROVIDER_CAPACITY_LEASE_MS,
+  DEFAULT_PROVIDER_CAPACITY_LIMITS
+} from '../services/api/src/provider-capacity.ts'
 import { createPostgresAuthSessionStore } from '../services/api/src/auth-sessions.ts'
 import { createPostgresSessionStore } from '../services/api/src/session-store.ts'
 import { createPostgresOrganizationAiTimeBudgetStore } from '../services/api/src/organization-ai-time-budget.ts'
@@ -295,15 +300,22 @@ let sessionId
 let patientProfileId
 let apiServer
 let apiReplicaServer
+let apiProcessReplica
 let apiReplicaRedis
 let apiReplicaPool
 let jwksServer
+let openAiMockServer
+let scaleOutIngressServer
+let scaleOutIngressPort
+let scaleOutMockRequests = 0
+const scaleOutIngressSelections = []
 let browserServer
 console.error('[phase2-verify] Creating the disposable PostgreSQL database.')
 let supabaseServer
 let browser
 let browserSessionId
 let browserPatientProfileId
+let scaleOutSessionId
 let tenantId
 let subjectId
 
@@ -774,6 +786,7 @@ try {
     sessionStore,
     recordSessionCommitTiming: recordRuntimeMetric,
     requestRateLimitStore: createRedisRequestRateLimitStore(redis),
+    providerCapacityStore: createRedisProviderCapacityAdmissionStore(redis),
     allowedOrigins: [webOrigin]
   }
   apiServer = createApiApp(apiDependencies).listen(apiPort, '127.0.0.1')
@@ -804,10 +817,251 @@ try {
     sessionStore: createPostgresSessionStore(
       apiReplicaPool, createRedisPatientStateStore(apiReplicaRedis)
     ),
-    requestRateLimitStore: createRedisRequestRateLimitStore(apiReplicaRedis)
+    requestRateLimitStore: createRedisRequestRateLimitStore(apiReplicaRedis),
+    providerCapacityStore: createRedisProviderCapacityAdmissionStore(apiReplicaRedis)
   }
   apiReplicaServer = createApiApp(apiReplicaDependencies).listen(apiReplicaPort, '127.0.0.1')
   await once(apiReplicaServer, 'listening')
+  const apiProcessPort = await getFreePort()
+  const apiProcessBase = `http://127.0.0.1:${apiProcessPort}`
+  const openAiMockPort = await getFreePort()
+  openAiMockServer = createHttpServer((_request, response) => {
+    scaleOutMockRequests += 1
+    response.writeHead(500, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ error: { message: 'Unexpected provider request in scale-out verification' } }))
+  })
+  openAiMockServer.listen(openAiMockPort, '127.0.0.1')
+  await once(openAiMockServer, 'listening')
+  const childRedisUrl = new URL(isolatedRedisUrl)
+  childRedisUrl.pathname = `/${isolatedRedisDatabase}`
+  const startScaleOutApiProcess = () => {
+    const child = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], {
+      cwd: fileURLToPath(new URL('../services/api/', import.meta.url)),
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        NODE_ENV: 'test',
+        HOST: '127.0.0.1',
+        PORT: String(apiProcessPort),
+        DATABASE_URL: testUrl.toString(),
+        REDIS_URL: childRedisUrl.toString(),
+        OPENAI_API_KEY: 'phase2-verification-no-network-key',
+        OPENAI_BASE_URL: `http://127.0.0.1:${openAiMockPort}/v1`,
+        API_AUTH_JWT_ISSUER: testIssuer,
+        API_AUTH_JWT_AUDIENCE: 'authenticated',
+        API_AUTH_JWT_JWKS_URL: jwksUrl
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    let recentOutput = ''
+    for (const stream of [child.stdout, child.stderr]) {
+      stream?.on('data', (chunk) => {
+        recentOutput = `${recentOutput}${chunk.toString()}`.slice(-2_000)
+      })
+    }
+    child.verificationOutput = () => recentOutput
+    return child
+  }
+  const waitForScaleOutApiProcess = async (child) => {
+    let readinessFailure = 'API readiness request did not return HTTP 200'
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      if (child.exitCode !== null) {
+        throw new Error(`Independent API process exited before readiness: ${child.verificationOutput()}`)
+      }
+      try {
+        const response = await fetch(`${apiProcessBase}/readyz`, { signal: AbortSignal.timeout(1_000) })
+        if (response.status === 200) return
+        readinessFailure = `readiness returned HTTP ${response.status}`
+      } catch (error) {
+        readinessFailure = error instanceof Error ? error.message : 'unknown readiness error'
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+    throw new Error(`Independent API process did not become ready (${readinessFailure}): ${child.verificationOutput()}`)
+  }
+  apiProcessReplica = startScaleOutApiProcess()
+  await waitForScaleOutApiProcess(apiProcessReplica)
+  const scaleOutBackends = [apiBase, apiProcessBase]
+  let scaleOutNextBackend = 0
+  scaleOutIngressServer = createHttpServer((request, response) => {
+    const backendIndex = scaleOutNextBackend++ % scaleOutBackends.length
+    scaleOutIngressSelections.push(backendIndex)
+    const backend = new URL(scaleOutBackends[backendIndex])
+    const upstream = httpRequest({
+      hostname: backend.hostname,
+      port: backend.port,
+      path: request.url ?? '/',
+      method: request.method,
+      headers: { ...request.headers, host: backend.host }
+    }, (upstreamResponse) => {
+      response.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers)
+      upstreamResponse.pipe(response)
+    })
+    upstream.on('error', (error) => {
+      if (!response.headersSent) response.writeHead(502, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({
+        error: error.message,
+        backendIndex,
+        childOutput: backendIndex === 1 ? apiProcessReplica?.verificationOutput() : undefined
+      }))
+    })
+    request.pipe(upstream)
+  })
+  scaleOutIngressPort = await getFreePort()
+  scaleOutIngressServer.listen(scaleOutIngressPort, '127.0.0.1')
+  await once(scaleOutIngressServer, 'listening')
+  const scaleOutIngressBase = `http://127.0.0.1:${scaleOutIngressPort}`
+  const scaleOutHeaders = { authorization: `Bearer ${token}`, 'x-gptmd-tenant-id': tenantId }
+  const readScaleOutJson = async (response, label) => {
+    const body = await response.text()
+    try {
+      return JSON.parse(body)
+    } catch {
+      throw new Error(`${label} returned non-JSON HTTP ${response.status}: ${body.slice(0, 500)}`)
+    }
+  }
+  const ingressSelectionStart = scaleOutIngressSelections.length
+  for (let requestIndex = 0; requestIndex < 2; requestIndex += 1) {
+    const response = await fetch(`${scaleOutIngressBase}/api/account/tenants`, { headers: scaleOutHeaders })
+    const result = await readScaleOutJson(response, `No-affinity ingress request ${requestIndex + 1}`)
+    if (response.status !== 200 || result.memberships?.[0]?.tenantId !== tenantId) {
+      throw new Error(`No-affinity ingress request ${requestIndex + 1} failed through an API process: ${JSON.stringify(result)}`)
+    }
+  }
+  const scaleOutSessionKey = `verify-scale-session-${randomBytes(6).toString('hex')}`
+  const scaleOutCreateHeaders = { ...scaleOutHeaders, 'idempotency-key': scaleOutSessionKey }
+  const scaleOutCreateResponses = await Promise.all([
+    fetch(`${scaleOutIngressBase}/api/sessions`, { method: 'POST', headers: scaleOutCreateHeaders }),
+    fetch(`${scaleOutIngressBase}/api/sessions`, { method: 'POST', headers: scaleOutCreateHeaders })
+  ])
+  const scaleOutCreatedSessions = await Promise.all(scaleOutCreateResponses.map(
+    (response, index) => readScaleOutJson(response, `Ingress session creation ${index + 1}`)
+  ))
+  scaleOutSessionId = scaleOutCreatedSessions[0]?.sessionId
+  const ingressBackendSet = new Set(scaleOutIngressSelections.slice(ingressSelectionStart))
+  if (scaleOutCreateResponses.some((response) => response.status !== 201) ||
+      scaleOutCreatedSessions.some((session) => session.sessionId !== scaleOutSessionId) ||
+      !/^[A-Za-z0-9_-]{43}$/.test(scaleOutSessionId ?? '') || ingressBackendSet.size !== 2) {
+    throw new Error(`Two-process ingress switching did not preserve one idempotent session: ${JSON.stringify({
+      statuses: scaleOutCreateResponses.map((response) => response.status),
+      sessions: scaleOutCreatedSessions,
+      selectedBackends: [...ingressBackendSet]
+    })}`)
+  }
+
+  const scaleOutCapacityStore = createRedisProviderCapacityAdmissionStore(redis)
+  const scaleOutCapacityLeases = []
+  try {
+    for (let index = 0; index < DEFAULT_PROVIDER_CAPACITY_LIMITS.maxConcurrent; index += 1) {
+      const leaseId = await scaleOutCapacityStore.tryAcquire(
+        'interactive', DEFAULT_PROVIDER_CAPACITY_LIMITS, DEFAULT_PROVIDER_CAPACITY_LEASE_MS
+      )
+      if (!leaseId) throw new Error('Could not saturate the shared provider capacity for ingress acceptance')
+      scaleOutCapacityLeases.push(leaseId)
+    }
+    if (scaleOutNextBackend % 2 === 0) {
+      const readyResponse = await fetch(`${scaleOutIngressBase}/readyz`)
+      if (readyResponse.status !== 200) throw new Error('Scale-out ingress could not select the process before saturation')
+    }
+    const mockRequestCountBeforeSaturation = scaleOutMockRequests
+    const saturationResponse = await fetch(
+      `${scaleOutIngressBase}/api/sessions/${scaleOutSessionId}/setup`,
+      { method: 'POST', headers: { ...scaleOutHeaders, 'idempotency-key': `verify-scale-saturation-${randomBytes(5).toString('hex')}` } }
+    )
+    const saturationResult = await readScaleOutJson(saturationResponse, 'Saturated setup request')
+    if (scaleOutIngressSelections.at(-1) !== 1 || saturationResponse.status !== 503 ||
+        scaleOutMockRequests !== mockRequestCountBeforeSaturation) {
+      throw new Error(`Saturated API process did not reject setup before provider work: ${JSON.stringify({
+        selectedBackend: scaleOutIngressSelections.at(-1),
+        status: saturationResponse.status,
+        result: saturationResult,
+        providerRequests: scaleOutMockRequests - mockRequestCountBeforeSaturation
+      })}`)
+    }
+  } finally {
+    await Promise.all(scaleOutCapacityLeases.map((leaseId) => scaleOutCapacityStore.release(leaseId)))
+  }
+
+  apiProcessReplica.kill('SIGTERM')
+  await once(apiProcessReplica, 'exit')
+  apiProcessReplica = startScaleOutApiProcess()
+  await waitForScaleOutApiProcess(apiProcessReplica)
+  if (scaleOutNextBackend % 2 === 0) {
+    const readyResponse = await fetch(`${scaleOutIngressBase}/readyz`)
+    if (readyResponse.status !== 200) throw new Error('Scale-out ingress could not select the restarted API process')
+  }
+  const retriedAfterRestart = await fetch(`${scaleOutIngressBase}/api/sessions`, {
+    method: 'POST', headers: scaleOutCreateHeaders
+  })
+  const retriedAfterRestartSession = await readScaleOutJson(retriedAfterRestart, 'Session retry after API restart')
+  if (retriedAfterRestart.status !== 201 || retriedAfterRestartSession.sessionId !== scaleOutSessionId) {
+    throw new Error('API process restart did not preserve shared PostgreSQL session creation idempotency')
+  }
+  console.error(`[phase2-verify] Two API OS processes behind a loopback round-robin ingress shared PostgreSQL and Redis; session creation survived backend switching and process restart, and shared-capacity saturation was rejected before provider I/O.`)
+  const providerCapacityStore = createRedisProviderCapacityAdmissionStore(redis)
+  const providerCapacityReplicaStore = createRedisProviderCapacityAdmissionStore(apiReplicaRedis)
+  const sharedCapacityLimits = DEFAULT_PROVIDER_CAPACITY_LIMITS
+  const leases = []
+  try {
+    const setupLease = await providerCapacityStore.tryAcquire(
+      'setup', sharedCapacityLimits, DEFAULT_PROVIDER_CAPACITY_LEASE_MS
+    )
+    if (!setupLease) throw new Error('The first replica could not acquire the shared setup lease')
+    leases.push([providerCapacityStore, setupLease])
+    let replicaConfigMismatchRejected = false
+    try {
+      await providerCapacityReplicaStore.tryAcquire('interactive', {
+        ...sharedCapacityLimits,
+        maxConcurrent: sharedCapacityLimits.maxConcurrent + 1
+      }, DEFAULT_PROVIDER_CAPACITY_LEASE_MS)
+    } catch {
+      replicaConfigMismatchRejected = true
+    }
+    if (!replicaConfigMismatchRejected) {
+      throw new Error('A replica with a different global capacity configuration was not rejected')
+    }
+    const setupReplicaLease = await providerCapacityReplicaStore.tryAcquire(
+      'setup', sharedCapacityLimits, DEFAULT_PROVIDER_CAPACITY_LEASE_MS
+    )
+    if (!setupReplicaLease) throw new Error('The second replica could not acquire the second shared setup lease')
+    leases.push([providerCapacityReplicaStore, setupReplicaLease])
+    if (await providerCapacityStore.tryAcquire(
+      'setup', sharedCapacityLimits, DEFAULT_PROVIDER_CAPACITY_LEASE_MS
+    ) !== null) {
+      throw new Error('A second replica exceeded the shared setup reservation')
+    }
+    const interactiveLease = await providerCapacityStore.tryAcquire(
+      'interactive', sharedCapacityLimits, DEFAULT_PROVIDER_CAPACITY_LEASE_MS
+    )
+    if (!interactiveLease) throw new Error('Interactive work could not use its globally reserved slot')
+    leases.push([providerCapacityStore, interactiveLease])
+    const secondInteractiveLease = await providerCapacityReplicaStore.tryAcquire(
+      'interactive', sharedCapacityLimits, DEFAULT_PROVIDER_CAPACITY_LEASE_MS
+    )
+    if (!secondInteractiveLease) throw new Error('A second interactive replica could not use reserved capacity')
+    leases.push([providerCapacityReplicaStore, secondInteractiveLease])
+    if (await providerCapacityStore.tryAcquire(
+      'interactive', sharedCapacityLimits, DEFAULT_PROVIDER_CAPACITY_LEASE_MS
+    ) !== null) {
+      throw new Error('Replicas exceeded the shared provider concurrency ceiling')
+    }
+  } finally {
+    await Promise.all(leases.map(([store, leaseId]) => store.release(leaseId)))
+  }
+  const recoveredSetupLease = await providerCapacityReplicaStore.tryAcquire(
+    'setup', sharedCapacityLimits, 60_000
+  )
+  if (!recoveredSetupLease) throw new Error('A released cross-replica provider lease was not reusable')
+  await providerCapacityReplicaStore.release(recoveredSetupLease)
+  const orphanedLease = await providerCapacityStore.tryAcquire('interactive', sharedCapacityLimits, 1_000)
+  if (!orphanedLease) throw new Error('A provider lease could not be acquired for expiry recovery')
+  await new Promise((resolve) => setTimeout(resolve, 1_100))
+  const expiredLeaseReplacement = await providerCapacityReplicaStore.tryAcquire(
+    'interactive', sharedCapacityLimits, 1_000
+  )
+  if (!expiredLeaseReplacement) throw new Error('An abandoned provider lease did not expire for another replica')
+  await providerCapacityReplicaStore.release(expiredLeaseReplacement)
+  console.error('[phase2-verify] Cross-replica Redis provider admission passed.')
   const authHeaders = { authorization: `Bearer ${token}`, 'x-gptmd-tenant-id': tenantId }
   const membershipsResponse = await fetch(`${apiBase}/api/account/tenants`, {
     headers: { authorization: `Bearer ${token}` }
@@ -869,9 +1123,10 @@ try {
     `SELECT count(*)::int AS count FROM app_sessions WHERE tenant_id = $1 AND subject_id = $2`,
     [tenantId, subjectId]
   )
+  const expectedOwnedSessionCountAfterConflict = scaleOutSessionId ? 2 : 1
   if (conflictingCreateResponse.status !== 409 ||
       conflictingCreatedSession.error !== 'Session creation key was already used with a different request' ||
-      ownedSessionCountAfterConflict.rows[0]?.count !== 1) {
+      ownedSessionCountAfterConflict.rows[0]?.count !== expectedOwnedSessionCountAfterConflict) {
     throw new Error('Reusing a session-creation key with changed request data did not conflict without creating another session')
   }
   const storedIdentity = await testPool.query(
@@ -1037,10 +1292,25 @@ try {
   }
   const worker = createSessionEventWorker(redis, testPool, { consumerName: `verify-${process.pid}`, blockMs: 1 })
   await worker.ensureGroup()
-  const setupUsageEvents = await worker.processOnce()
-  if (setupUsageEvents !== 1) {
+  let setupEventsProcessed = 0
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const processed = await worker.processOnce()
+    setupEventsProcessed += processed
+    const saturationAudits = await testPool.query(
+      `SELECT event_type FROM session_scenario_generation_audits WHERE session_id = $1`,
+      [scaleOutSessionId]
+    )
+    if (saturationAudits.rows.length === 1) break
+    if (processed === 0) await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  const scaleOutSaturationAudit = await testPool.query(
+    `SELECT event_type FROM session_scenario_generation_audits WHERE session_id = $1`,
+    [scaleOutSessionId]
+  )
+  if (setupEventsProcessed < 1 || scaleOutSaturationAudit.rows.length !== 1 ||
+      scaleOutSaturationAudit.rows[0]?.event_type !== 'scenario_generation_failure') {
     const streamLength = await redis.sendCommand(['XLEN', streamKey])
-    throw new Error(`Setup provider-usage event was not persisted exactly once: processed=${setupUsageEvents}, streamLength=${streamLength}`)
+    throw new Error(`Cross-process provider saturation did not persist its failure audit: processed=${setupEventsProcessed}, auditRows=${scaleOutSaturationAudit.rows.length}, streamLength=${streamLength}`)
   }
   const durableSetupUsage = await testPool.query(
     `SELECT operation, provider_response_id, input_tokens, output_tokens
@@ -2243,6 +2513,7 @@ try {
     scenarioProviderFailover: 'a disposable Anthropic-generated session persisted a nullable OpenAI conversation reference, passed PostgreSQL identity verification, pinned its first patient turn to Anthropic, and recorded both usage events with explicit provider labels',
     sessionWorkloadMetrics: handoffProbeMetrics,
     sessionWorkloadPersistence: `all ${handoffProbeCount} authenticated synthetic turns and identifier-only usage-missing audit events were persisted through the isolated PostgreSQL/Redis worker (${drainedHandoffProbeEvents} total events drained)`,
+    scaleOutProcessAcceptance: 'two API OS processes shared isolated PostgreSQL and Redis behind a loopback round-robin ingress; authenticated requests switched processes, same-key session creation remained idempotent after restart, and a saturated setup returned 503 without provider I/O',
     assessmentDraft: 'partial assessment fields survive owner-scoped restore; monotonically increasing revisions reject late stale saves',
     realtimeAudioUsage: 'migration 023 applied to the disposable database; provider-event duration stored once despite duplicate delivery and observer interruption persisted without storing transcript text',
     missingStateRecovery: 'rebuilt accepted patient fact, disclosure, assessment, and terminal event from PostgreSQL while preserving the immutable seeded profile',
@@ -2251,6 +2522,19 @@ try {
   }, null, 2) + '\n')
 } finally {
   if (browser) await browser.close()
+  if (scaleOutIngressServer) {
+    await new Promise((resolve, reject) => scaleOutIngressServer.close((error) => error ? reject(error) : resolve()))
+  }
+  if (apiProcessReplica && apiProcessReplica.exitCode === null) {
+    const childExit = once(apiProcessReplica, 'exit')
+    apiProcessReplica.kill('SIGTERM')
+    const killTimer = setTimeout(() => apiProcessReplica.kill('SIGKILL'), 5_000)
+    await childExit
+    clearTimeout(killTimer)
+  }
+  if (openAiMockServer) {
+    await new Promise((resolve, reject) => openAiMockServer.close((error) => error ? reject(error) : resolve()))
+  }
   if (browserServer && browserServer.exitCode === null) {
     browserServer.kill('SIGTERM')
     const killTimer = setTimeout(() => browserServer.kill('SIGKILL'), 3_000)
@@ -2271,7 +2555,7 @@ try {
   }
   if (apiReplicaRedis?.isOpen) await apiReplicaRedis.quit()
   await apiReplicaPool?.end()
-  const sessionIdsToClean = [sessionId, browserSessionId].filter((id) => typeof id === 'string')
+  const sessionIdsToClean = [sessionId, browserSessionId, scaleOutSessionId].filter((id) => typeof id === 'string')
   if (sessionIdsToClean.length) {
     const streamRows = await redis.sendCommand(['XRANGE', streamKey, '-', '+'])
     const matchingIds = Array.isArray(streamRows)

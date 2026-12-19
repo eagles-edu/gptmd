@@ -1,5 +1,29 @@
 # Architectural and operational decisions
 
+## 2026-12-19 - Prepare opt-in live API replica activation
+
+**Beginning - trigger and context:** Local phase-two acceptance now proved that separate API processes share Redis and PostgreSQL through an isolated round-robin ingress. The live test host still runs one API process on port 4100 and sends Nginx traffic directly to it; q11 requires deployed replica and load evidence.
+
+**Middle - decisions and work:** Added an explicit root-run `configure:live-scaleout` command, a loopback-only replica unit on port 4101, an Nginx upstream for ports 4100 and 4101, and a loopback-only readiness endpoint that reports the selected backend only to local callers. Provisioning verifies the existing API, starts and waits for the replica before switching Nginx, validates and reloads Nginx, and restores previous configuration on failure. Future releases restart the primary and replica sequentially and wait for each readiness check; the restricted operations surface includes the replica only when its unit is installed. The change remains opt-in and was not activated on the host.
+
+**End - outcome and verification:** `npm run check` completed with 548 unit tests, 72 desktop browser tests, 54 encounter-preflight passes with 2 expected skips, 10 mobile-viewer tests, 1 viewer-tool test, lint, style/HTML validation, type/config checks, API/schema/diagram checks, and warning-free production/E2E builds. After the final Nginx header-inheritance adjustment, the focused live-deployment suite passed all 17 tests and the upstream/locations passed syntax validation in an isolated temporary Nginx config. `systemd-analyze verify` exited 0 for the replica unit and printed existing warnings for unrelated `lshttpd.service`. Fresh live-host reads still show one active API on 4100, no replica unit, and Nginx proxying to 4100. The PR remains untouched and the local follow-up remains uncommitted. Keep q03 and q11 open for deployed acceptance; q11 also needs setup/turn switching, saturation, Redis-loss, and restart evidence.
+
+**Future utility:** Provides a reviewable, reversible activation path and prevents an API release from leaving an installed second replica on the prior release.
+
+**Project impact:** Observed: local deployment controls and diagnostics are prepared and tested. No live topology, availability, load, or learner behavior changed or was verified.
+
+## 2026-12-19 - Verify API process switching in an isolated scale-out topology
+
+**Beginning - trigger and context:** The shared Redis provider-admission implementation had only been exercised through API app instances in one process. Checklist nodes `q03` and `q11` require stronger evidence that separately running API processes share state and provider limits.
+
+**Middle - decisions and work:** Extended `npm run verify:phase2` to launch a second API OS process using the normal production service-client wiring, but with disposable PostgreSQL, an isolated loopback Redis database, a local JWKS endpoint, and a local OpenAI mock that prevents external provider traffic. A temporary loopback round-robin HTTP ingress routes authenticated requests across that process and the verifier's Express API. The acceptance creates one session across alternating processes, restarts the child process and replays the same idempotency key, then saturates all shared provider leases and submits setup through the child API.
+
+**End - outcome and verification:** The isolated phase-two verifier passed. Requests switched across both API processes; session creation remained idempotent after switching and process restart; saturated setup returned HTTP 503 without contacting the provider mock; and the setup failure audit persisted through the event worker. `npm run check` then passed lint, 543 unit tests, the API/schema/diagram checks, warning-free builds, 72 desktop browser tests, 54 preflight passes with 2 expected skips, 10 mobile-viewer tests, and the viewer-tool test. The run used a disposable PostgreSQL database and temporary Redis Stack, both cleaned after verification. The later 60-turn local workload had state/event commit p50/p95/max of 0.771/1.709/8.911 ms (1 of 60 at or above 5 ms) and audit enqueue p50/p95/max of 1.199/2.554/3.918 ms (0 of 60 at or above 5 ms). Keep `q03`, `q11`, and `q16` open: this temporary ingress is not the deployed proxy, and production replica/load, Redis-loss, turn-switching, and stable sub-5-ms evidence remain outstanding.
+
+**Future utility:** Provides repeatable local process-boundary coverage before requesting any live test-host topology change.
+
+**Project impact:** Observed: Redis-backed coordination, idempotent session creation, provider saturation handling, and restart recovery work across local API processes on disposable backing services. No production availability, performance, or clinical behavior was verified.
+
 ## 2026-10-16 - Deploy system-admin-only patient variant controls
 
 **Beginning - trigger and context:** The project policy assigns model voice and
@@ -1426,3 +1450,121 @@ callback or broaden the CRS exclusion for that separate gate.
 - `persistence/HISTORY.md`
 <!-- curatormd-v2:block-sha256:d434130f3dc8df469bd42cbece4e48211c2427a01dafe28b5b94bf29fce2df93 -->
 <!-- curatormd-v2:sde:ed843d2e8e6efc372dc7b4e4ca043eba6b8773e213708034f9a4d2c6f8b0f81f:end -->
+
+<!-- curatormd-v2:sde:e4dfd43fff7e54adcfc83a8081b97aff319798370ac4de9b5e7e81f4d1c64bb0:start -->
+### Run the current fictional patient\-turn evaluation cases so
+
+- SDE: `d5b2ee77413b41db941d3860907f52b8`
+- Significance: 4 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T15:23:58+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `5e46cf84c8624ac49fb5babd9bd052fd`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `3b0a7a578c0ccc656e427a52f8626921076cc669002a100e74cae0713ea8ba50`
+- Project config SHA-256: `0bda1da77fc081bc021abb682ff286fe3a710d7992afd7b3e2d154568ef99c15`
+- Draft SHA-256: `be00a692bcac70440f0dcd315591df2bfb5a057c3baadc720a83cf032cf0a24e`
+- Supporting facts SHA-256: `764fce11019393fa9afcbe498b858645591c24a8152271d893d8bc0611ffdcb5`
+- Evidence state SHA-256: `d3641b44f2bd9dd25b598008979f48749dc788e2135651c92b2f792b45dc51a1`
+- Destination baseline SHA-256: `7d98efb480165bf4c65464f3831f035465aebaf925e9809a9814530a058b3aea`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-16T00:55:17+07:00`
+- Successfully completed: `2026-12-16T01:30:09+07:00`
+- Problem / plan task: Run the current fictional patient\-turn evaluation cases so the educator\-owner can review behavioral evidence for prompt v18 with complete schema\-11 profiles\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T15:23:58+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Added patient\-turn prompt v19 to keep social\-interaction preferences from broadening the asked history topic; kept v18 instructions pinned and full\-canon projection supported; made the live review runner retain bounded case failures and cleanup outcomes\. Added regression coverage and the current v19 review record\.
+- Completed the guarded synthetic patient\-turn v19 review: 18 cases plus two trauma follow\-ups passed output validation; the runner recorded all 18 Conversation deletions and zero cleanup failures\. Recorded model, prompt/schema/policy versions, compact deidentified outputs, and estimated $0\.01114952 cost in docs/patient\-individuality\-evaluation\.md\. The full project check passed with 519 unit tests and all configured browser/mobile suites; behavioral owner ratings remain pending\.
+
+- Future utility: Use this when changing patient\-turn prompts or reviewing mismatched\-field validation failures; preserve historical prompt pins and continue requiring learner elicitation\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:60c480bf2fcab8dc25f55c73c43656a39ba486d663d2df9d2207733e3ef84558 -->
+<!-- curatormd-v2:sde:e4dfd43fff7e54adcfc83a8081b97aff319798370ac4de9b5e7e81f4d1c64bb0:end -->
+
+<!-- curatormd-v2:sde:5d841b19d66f21eb8a3f4983a7199bf50d95e0f30f19205425b60bc7ed7193bb:start -->
+### Update the modernization checklist to identify patient\-turn prompt
+
+- SDE: `622311a83ad54410ae2579264bced7ca`
+- Significance: 1 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T15:45:27+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `68c91e43c8f649d788ff4ddb18acce7c`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `9c92e8147aae8fc430575b45da41ab91fd628acc27af8ab508d762577ae6a611`
+- Project config SHA-256: `0bda1da77fc081bc021abb682ff286fe3a710d7992afd7b3e2d154568ef99c15`
+- Draft SHA-256: `0f4c40b2f40114673545f2b0eedebf9e02e95f583c6e8ebc166478bdb3e7a58d`
+- Supporting facts SHA-256: `0b312321bb1335c4bd903795a2926a21dff3319f7a8b4a68a8f4911889a80363`
+- Evidence state SHA-256: `492717c9eb5a3f5b822b3d41a4acff6f55f543fb862e415fa11b612842384743`
+- Destination baseline SHA-256: `edc8439e03e30e6ecfb34989dac25150c4d338bbd58002b628e5b1d285dbbb14`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-16T01:33:08+07:00`
+- Successfully completed: `2026-12-16T01:36:09+07:00`
+- Problem / plan task: Update the modernization checklist to identify patient\-turn prompt v19 as current while preserving historical pins and open evaluation gates\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T15:45:27+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Updated modernization checklist node s08 and its verification header to identify patient\-turn prompt v19 as current, preserve v18 pinned\-session support, and leave live v24 scenario generation and educator ratings open\. Document\-only checks passed: s08 is unique, its cross\-document wording matches the runtime version, all 36 relative links resolve, and git diff \-\-check is clean; no application tests were run for this documentation sync\.
+
+- Future utility: Consult this when reading s08 to identify current versus pinned patient\-turn prompts and the evidence still required for v24 scenario generation and educator rating\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:87eb6dd1690277b0c3aa3dd5da98578f762d309190cc025f3cf4a31ee96ef2fe -->
+<!-- curatormd-v2:sde:5d841b19d66f21eb8a3f4983a7199bf50d95e0f30f19205425b60bc7ed7193bb:end -->
+
+<!-- curatormd-v2:sde:789ce36ab88379a203cdf23f4010f4dea3cd28d9ef75ff20fd9440a5f9079494:start -->
+### Make the isolated live setup verifier cover current
+
+- SDE: `9eb502d29b004e479efe9f630a3d6be6`
+- Significance: 4 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T15:46:47+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `b17fa742550d410d93a5d5bcd17544fd`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `a5965ee3fc13b3512ccbf58b051120bdff1986b22e1c5bbe58deb844b25dd77b`
+- Project config SHA-256: `0bda1da77fc081bc021abb682ff286fe3a710d7992afd7b3e2d154568ef99c15`
+- Draft SHA-256: `6b08416c4bc38ff8053c25a0f5264e63b5437844c04d03c8f3917bff30448752`
+- Supporting facts SHA-256: `079e47de1c448ec9ce0cb61e6114b80d72f42d952820a09acf280e3b70983831`
+- Evidence state SHA-256: `e249f3577a2458b03873a54be10edefe3902996dfffaa4fd3712afc4ba67d27f`
+- Destination baseline SHA-256: `9a711c2180421c1ed9bbebcf44a5df6896f2ce7e71a02b7e2a2577c13ebfa660`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-16T01:38:01+07:00`
+- Successfully completed: `2026-12-16T02:05:44+07:00`
+- Problem / plan task: Make the isolated live setup verifier cover current patient\-scenario prompt v24/schema 11 complete\-canon generation instead of the obsolete schema\-9 contract\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T15:46:47+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Replaced the live\-loop verifier's schema\-9 assertion with current v24/schema\-11 strict complete\-canon validation and added regression coverage rejecting unknown context\. A single isolated synthetic gpt\-6\-luna setup passed complete\-canon validation; same\-key setup/session/turn idempotency and two\-turn restoration passed\. Provider conversation cleanup reported zero failures; the temporary Redis container was stopped and PostgreSQL inventory found zero gptmd\_live\_setup\_\* databases\. No profile or transcript was retained\. Full npm run check passed: 521 unit, 66 browser, 49/52 preflight \(3 expected skips\), 10 mobile\-viewer, and 1 mobile\-viewer\-tool test; API/schema/production build checks passed\. The current Curator repository\_test evidence capture is unavailable \(null\), so this fact records observed work but does not independently attest the open criterion\.
+
+- Future utility: When schema drift or unknown whole\-person context recurs, use the strict complete\-context schema and current\-scenario reviewer; distinguish a single live synthetic profile from broad behavior or educator\-rated quality\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:d8d518c01a0422dd2f4b8ec5f8bbd52f4e4a218e2a0995d7a6d390b527de02da -->
+<!-- curatormd-v2:sde:789ce36ab88379a203cdf23f4010f4dea3cd28d9ef75ff20fd9440a5f9079494:end -->

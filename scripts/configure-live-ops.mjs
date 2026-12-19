@@ -150,8 +150,8 @@ export async function configureLiveOps() {
   }
   const operatorKey = (await readFile(keyPath, 'utf8')).trim()
   const overview = await signedOperatorRequest(operatorKey)
-  if (!overview.ok || overview.units?.length !== 3) {
-    throw new Error('The restricted operator did not return all three GPTMD services.')
+  if (!overview.ok || ![3, 4].includes(overview.units?.length)) {
+    throw new Error('The restricted operator did not return the three base GPTMD services and optional API replica.')
   }
   process.stdout.write('GPTMD restricted host operator is installed and responding. No system-admin identity was added; platform actions remain denied until an exact subject is configured.\n')
 }

@@ -171,7 +171,7 @@
           <div class="log-actions">
             <label class="visually-hidden" for="log-service">Service</label>
             <select id="log-service" v-model="selectedLogService" :disabled="!operatorAvailable" @change="loadLogs">
-              <option value="web">Web</option><option value="api">API</option><option value="worker">Worker</option>
+              <option v-for="service in serviceRows" :key="service.name" :value="service.name">{{ service.label }}</option>
             </select>
             <button class="text-button" type="button" :disabled="!operatorAvailable || logsLoading" @click="loadLogs">Refresh logs</button>
             <button class="text-button" type="button" :disabled="!operatorAvailable || actionBusy" @click="rotateLogs">Rotate journal</button>
@@ -193,7 +193,7 @@
 </template>
 
 <script setup lang="ts">
-type ServiceName = 'web' | 'api' | 'worker'
+type ServiceName = 'web' | 'api' | 'apiReplica' | 'worker'
 type SystemUnit = {
   service: ServiceName
   activeState: string
@@ -267,9 +267,12 @@ const dependencies = computed(() => Object.entries(overview.value?.dependencies 
 })))
 const serviceRows = computed(() => {
   const byName = new Map(overview.value?.systemdUnits.map((service) => [service.service, service]) ?? [])
-  return (['web', 'api', 'worker'] as const).map((name) => ({
+  const names: ServiceName[] = ['web', 'api']
+  if (byName.has('apiReplica')) names.push('apiReplica')
+  names.push('worker')
+  return names.map((name) => ({
     name,
-    label: name === 'web' ? 'Web' : name === 'api' ? 'API' : 'Worker',
+    label: name === 'web' ? 'Web' : name === 'api' ? 'API' : name === 'apiReplica' ? 'API replica' : 'Worker',
     activeState: byName.get(name)?.activeState ?? 'unavailable',
     subState: byName.get(name)?.subState ?? 'unknown',
     activeSince: byName.get(name)?.activeSince ?? null,

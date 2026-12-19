@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { parse } from 'dotenv'
 import { verifyLiveOAuthAuthorize } from './verify-live-oauth.mjs'
 import { verifyLiveBrowserRoutes } from './verify-live-browser.mjs'
+import { API_REPLICA_UNIT, liveDeploymentUnits, restartLiveServices } from './live-scaleout.mjs'
 
 const execFileAsync = promisify(execFile)
 const repoRoot = fileURLToPath(new URL('../', import.meta.url))
@@ -67,6 +68,15 @@ async function waitFor(url, label) {
   throw new Error(`${label} did not become ready (${lastStatus}).`)
 }
 
+async function liveServicesForDeployment() {
+  const { stdout } = await run('systemctl', ['show', API_REPLICA_UNIT, '--property=LoadState', '--value'])
+  const loadState = stdout.trim()
+  if (!loadState || !['loaded', 'not-found'].includes(loadState)) {
+    throw new Error(`Cannot determine whether ${API_REPLICA_UNIT} is configured (${loadState || 'empty LoadState'}).`)
+  }
+  return liveDeploymentUnits(loadState === 'loaded')
+}
+
 if (process.getuid() === 0) {
   throw new Error('Run npm run deploy:live as eaglesvn so release files keep the service owner.')
 }
@@ -109,6 +119,7 @@ const liveEnv = parse(await readFile(liveEnvPath, 'utf8'))
 if (!liveEnv.DATABASE_URL || !liveEnv.REDIS_URL) {
   throw new Error('The private GPTMD live API environment must set DATABASE_URL and REDIS_URL.')
 }
+const services = await liveServicesForDeployment()
 const pgModule = await import(pathToFileURL(join(apiStage, 'node_modules/pg/lib/index.js')))
 const Client = pgModule.Client ?? pgModule.default.Client
 const database = new Client({ connectionString: liveEnv.DATABASE_URL })
@@ -139,15 +150,21 @@ await symlink(release, nextLink)
 await rename(nextLink, currentLink)
 
 try {
-  await run('sudo', ['systemctl', 'restart', 'gptmd-live-web.service', 'gptmd-live-api.service', 'gptmd-live-worker.service'])
-  await waitFor('http://127.0.0.1:3100/', 'GPTMD web service')
-  await waitFor('http://127.0.0.1:4100/readyz', 'GPTMD API')
+  await restartLiveServices({
+    runCommand: (units) => run('sudo', ['systemctl', 'restart', ...units]),
+    waitFor,
+    replicaInstalled: services.includes(API_REPLICA_UNIT)
+  })
 } catch (error) {
   if (previousRelease) {
     const rollbackLink = join(deployRoot, `current.rollback-${process.pid}`)
     await symlink(previousRelease, rollbackLink)
     await rename(rollbackLink, currentLink)
-    await run('sudo', ['systemctl', 'restart', 'gptmd-live-web.service', 'gptmd-live-api.service', 'gptmd-live-worker.service']).catch(() => undefined)
+    await restartLiveServices({
+      runCommand: (units) => run('sudo', ['systemctl', 'restart', ...units]),
+      waitFor,
+      replicaInstalled: services.includes(API_REPLICA_UNIT)
+    }).catch(() => undefined)
   }
   throw error
 }

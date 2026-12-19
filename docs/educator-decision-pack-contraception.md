@@ -7,9 +7,15 @@
 **Internal source record:** `Contraception counseling and management` (`routine_care_service`)
 **Input variants:** initiation or method selection; continuation/refill/side-effect/bleeding management; named-method visit (IUD, implant, pill, injectable, emergency, barrier, or permanent contraception); postpartum contraception.
 
-## 1. Scope decision still required
+## 1. Proposed illustrative case candidate
 
-The educator selected the **contraception counseling and management** family for one illustrative example. The **visit variant is still pending**; this draft does not select initiation or method-selection as the case. Keep the source variants distinct. Before a case can be written, the educator must select one variant and define the patient’s age, pregnancy/postpartum stage, reproductive goals, method preference, relevant medical and medication history, and jurisdiction. Do not assume a patient wants pregnancy prevention, wants a method, prefers a highly effective method, or agrees to an intimate examination.
+**Candidate variant:** United States, adult, patient-initiated counseling about reversible contraception; the visit ends without selecting or starting a method. This is a concrete proposal for educator review, not an educator decision. The educator may accept, edit, or reject the variant and facts below. No runtime behavior is authorized by this proposal.
+
+**Candidate patient facts:** A fictional 29-year-old asks to compare reversible options and says they want to avoid pregnancy for about two years, but want time to decide and do not want to start a method during this visit. The patient has no current contraception-related symptom to evaluate. The case does not specify sexual activity, partner gender, pregnancy risk, or a preferred method; none may be inferred. The complete synthetic profile still must author every required whole-person field and every fact relevant to the selected rubric. Method-specific eligibility is not scored because the patient has not chosen a method and no method is initiated.
+
+**Candidate case boundary:** This is counseling only. It excludes method initiation, refill, side-effect management, emergency contraception, postpartum care, procedure or fitting, intimate examination, diagnostic testing, and result release. A later case that adds a method, symptom, pregnancy concern, or procedure needs its own indication, history, eligibility review, actions, tests/results, consent, and rubric decisions. Do not turn the candidate scope into an assumption about what a patient should choose.
+
+The educator selected the **contraception counseling and management** family for one illustrative example. This draft now proposes one visit variant so the case can be reviewed concretely. It does not choose or approve an individual method. Do not assume a patient wants pregnancy prevention, prefers a highly effective method, or agrees to an intimate examination.
 
 The catalog intake groups candidate work into four broad lanes. The decision card below makes the case-level choices explicit: select one primary lane and, where needed, name one method or subvariant. Emergency contraception is a distinct visit choice, not an implicit feature of routine method selection.
 
@@ -75,6 +81,24 @@ These points guide educator choices. They are not a patient-specific recommendat
 
 CDC’s test/exam classes are specific to safe initiation in healthy patients; a test that is not required to start a method may still be indicated for separate preventive or diagnostic reasons. Do not delay initiation for unrelated preventive screening results where the source says screening can occur concurrently.
 
+### Candidate decisions for this counseling-only case
+
+| Decision area | Proposed case-specific value for educator review | Approval status |
+| --- | --- | --- |
+| Visit and patient goal | Patient-initiated comparison of reversible options; patient wants to avoid pregnancy for about two years and chooses not to decide or start today. | Draft; accept/edit/reject |
+| Orders and results | None. Do not order a routine pregnancy test, blood/urine panel, STI test, imaging, or other diagnostic item in this asymptomatic counseling-only case. A separate indication or a future method-start case requires separate review. | Draft; no catalog item approved |
+| Examination and findings | No pelvic, breast, abdominal, or other physical exam is proposed. | Draft; no exam or finding approved |
+| Baseline chart measurements | The current setup response always exposes pulse, sitting blood pressure, respiratory rate, and measured temperature. Decide whether these synthetic baseline observations belong in this case, or defer the case until the app can omit them for a selected variant. | Open educator/product decision; not approved |
+| Education and follow-up | Candidate objective: explain that options and method-specific requirements differ, invite the patient’s questions and priorities, respect deferring a decision, and offer an educator-approved follow-up path. Detailed method advice and handout text remain to be selected from the pinned sources. | Draft; content pending |
+| Emergency/reproductive care | Emergency contraception, pregnancy-options counseling, abortion, miscarriage, and postpartum care are outside this visit’s authored scope. Do not infer that these topics are relevant from the contraception request alone. | Draft; explicitly excluded |
+| Genetic/DNA content | None; no family-history or genetic-testing indication is authored for this case. | Draft; explicitly excluded |
+| Rubric | Consider only the observable candidates in section 5: elicit and reflect the patient’s stated goal; explain relevant options without pressure; respect deferral; avoid unindicated orders/exams. Retain separate `not observed` and `not applicable` states. | Draft; weights, critical items, anchors, and score release need educator decision |
+| Result visibility and runtime | No orders, test results, exam findings, or scores are created or released. Baseline setup measurements remain a separate open decision because the current runtime displays them. | Not enabled |
+
+**Implementation constraint:** The current [`LearnerPatientProfileSchema`](../services/api/src/patient-setup.ts#L28) requires vital signs, and [`toLearnerPatientProfile`](../services/api/src/patient-setup.ts#L64) includes them in every learner setup response. The proposed “no exam or findings” case therefore cannot silently assume the learner will see no physical measurements. Educator review must explicitly include the baseline measurements in scope, or the product must support a per-case omission before this case is implemented. This draft authorizes neither choice.
+
+The CDC’s live provider pages retrieved on 2026-12-19 still identify the 2024 U.S. MEC and U.S. SPR as the governing CDC versions; CDC describes periodic review and publication of updates. Recheck the issuing-body pages when this case is approved or revised. The U.S. SPR says routine pregnancy testing is not necessary for every patient and that most patients need few or no tests before starting a method; those initiation statements do not create an order for this counseling-only case. See the [2024 U.S. MEC](https://www.cdc.gov/contraception/hcp/usmec/index.html), [2024 U.S. SPR](https://www.cdc.gov/mmwr/volumes/73/rr/rr7303a1.htm), [Appendix C test/exam table](https://www.cdc.gov/contraception/hcp/usspr/tests-before-contraception.html), and [pregnancy-assessment guidance](https://www.cdc.gov/contraception/hcp/usspr/not-pregnant.html). The U.S. SPR also centers noncoercive counseling, personal autonomy, and the patient’s values and goals; see CDC sections on [contraceptive decision-making](https://www.cdc.gov/mmwr/volumes/73/rr/rr7303a1.htm#Contraceptive_Decision_Making). ACOG’s full Committee Statement No. 1 remains unverified in this pass; its [shared medical decision-making resource](https://pcainitiative.acog.org/contraceptive-counseling/shared-medical-decision-making/) is a supporting resource, not a substitute for verifying the statement text.
+
 ### Results, release, and missing data
 
 - No diagnostic result is part of a generic counseling visit by default. Do not invent a pregnancy, STI, blood-pressure, or other result.
@@ -109,14 +133,14 @@ Fairness rules: do not score identity, disability, race/ethnicity, income, educa
 
 Complete these fields before a scenario catalog or rubric can be implemented:
 
-1. **Visit variant:** [ ] initiation/method selection; [ ] continuation/refill; [ ] side effect/bleeding; [ ] named method (name it); [ ] emergency contraception; [ ] postpartum (stage and breastfeeding status); [ ] other (specify).
-2. **Jurisdiction and learner level:** jurisdiction/state; adolescent/adult scope; confidentiality/consent rules to be sourced separately if minors are included; learner role and expected scope.
-3. **Patient facts:** age; reproductive goals; patient’s chosen decision-making role; pregnancy possibility/last relevant history; postpartum/breastfeeding status if applicable; symptoms; medical history; medications/interactions; risk factors; allergies; relevant exclusions.
-4. **Method options:** full range offered or educator-limited set with rationale; any patient-stated preference; how declining, switching, discontinuing, or requesting removal is represented.
-5. **Orders/results:** for each selected item, stable ID, indication, prerequisites, timing/specimen, allowed seeded results, release event, unavailable/not-ready behavior, and follow-up. Explicitly confirm whether there is no routine pregnancy test or other panel for the selected case.
-6. **Exam/procedure:** exact indication and components; consent/refusal/stop flow; chaperone rule from the applicable policy; completion event; finding references withheld after an incomplete or declined exam.
-7. **Emergency and education:** include or exclude emergency contraception; approved method/timing/follow-up; STI-prevention counseling; patient education and safety-net content.
-8. **Rubric:** approve/edit/delete each criterion; anchor wording; unweighted or weighted scoring; critical items; `not observed`/`not applicable`; evidence fields; debrief language and fairness review.
+1. **Visit variant:** review the proposed counseling-only variant or select another; distinguish initiation, continuation/refill, side-effect/bleeding, named-method, emergency-contraception, and postpartum cases.
+2. **Jurisdiction and learner level:** confirm United States and adult scope, or specify a different jurisdiction; confidentiality/consent rules must be sourced separately if minors are included; define learner role and expected scope.
+3. **Patient facts:** accept/edit/reject age and stated reproductive goal; author the complete profile, relevant medical/medication history, symptoms, pregnancy/postpartum facts, explicit negatives, and excluded assumptions.
+4. **Method options:** define which option categories the learner may discuss; identify any case-specific limits and rationale; specify how deferral, declining, switching, discontinuing, and removal are handled.
+5. **Orders/results:** approve no order for this counseling-only case, or specify each item’s stable ID, indication, prerequisites, timing/specimen, allowed seeded results, release event, unavailable/not-ready behavior, and follow-up. Confirm whether no routine pregnancy test or other panel is intended.
+6. **Exam/procedure and setup measurements:** confirm no exam for this case, or specify exact indication and components; consent/refusal/stop flow; chaperone rule from applicable policy; completion event; and finding visibility after completion. Also decide whether the current setup’s baseline pulse, sitting blood pressure, respiratory rate, and measured temperature are in scope; otherwise this variant requires per-case vital-sign suppression before implementation.
+7. **Emergency and education:** confirm emergency contraception and abortion/pregnancy-options topics are outside this case, or define their inclusion and relevant plan; approve patient education and safety-net content.
+8. **Rubric:** approve/edit/delete each criterion; define anchors and weights; identify critical items; define `not observed`/`not applicable`; approve evidence fields, debrief language, and fairness review.
 9. **Approval record:** educator name/role/date; scenario ID; catalog/rubric version; source versions; approval scope; exclusions; next review trigger.
 
 Until these fields are completed and approved, the runtime remains unchanged: no catalog order, result, exam, finding, or scoring rule is authorized by this pack.

@@ -88,6 +88,14 @@ function createSessionStore(overrides: Partial<SessionStore> = {}): SessionStore
     getActiveMemberships: vi.fn().mockResolvedValue([
       { tenantId: 'tenant-a', role: 'learner', sessionsEnabled: true, responsesEnabled: true, audioTranscriptionAvailable: true }, { tenantId: 'tenant-b', role: 'learner', sessionsEnabled: true, responsesEnabled: true, audioTranscriptionAvailable: true }
     ]),
+    getPracticeActivitySummary: vi.fn().mockResolvedValue({
+      totalSessions: 0,
+      completedSessions: 0,
+      cancelledSessions: 0,
+      failedSessions: 0,
+      inProgressSessions: 0,
+      lastActivityAt: null
+    }),
     consumeQuota: vi.fn().mockResolvedValue('allowed'),
     createAudioTranscriptionGrant: vi.fn().mockResolvedValue({ grantId: 'audio-grant-test' }),
     recordAudioProviderSession: vi.fn().mockResolvedValue(undefined),
@@ -335,6 +343,9 @@ describe('GPTMD API integrations', () => {
       units: [{
         service: 'api', activeState: 'active', subState: 'running', activeSince: null,
         restartCount: 0, memoryBytes: 1024, cpuNanoseconds: 1000
+      }, {
+        service: 'apiReplica', activeState: 'active', subState: 'running', activeSince: null,
+        restartCount: 0, memoryBytes: 1024, cpuNanoseconds: 1000
       }]
     })
     const getActiveMemberships = vi.fn().mockRejectedValue(new Error('System admins do not need tenant membership'))
@@ -349,7 +360,7 @@ describe('GPTMD API integrations', () => {
         headers: { authorization: `Bearer ${makeToken({ sub: 'platform-operator' })}` }
       })
       expect(allowed.status).toBe(200)
-      expect((await allowed.json()).systemdUnits).toHaveLength(1)
+      expect((await allowed.json()).systemdUnits).toHaveLength(2)
 
       const tenantAdmin = await fetch(`${baseUrl}/api/system-admin/overview`, {
         headers: { authorization: `Bearer ${makeToken({ sub: 'tenant-admin' })}` }
@@ -567,6 +578,47 @@ describe('GPTMD API integrations', () => {
       sessionId, tenantId: 'tenant-a', subjectId: 'learner-1', artifactId: 'artifact-test',
       downloadId: 'download-test', result: 'completed', bytesDownloaded: Buffer.byteLength('Learner: hello\nPatient: hi\n')
     }))
+  })
+
+  it('returns only non-scoring practice activity for the authenticated learner and workspace', async () => {
+    const getPracticeActivitySummary = vi.fn().mockResolvedValue({
+      totalSessions: 7,
+      completedSessions: 4,
+      cancelledSessions: 1,
+      failedSessions: 1,
+      inProgressSessions: 1,
+      lastActivityAt: '2026-12-19T10:30:00.000Z'
+    })
+    const sessionStore = createSessionStore({ getPracticeActivitySummary })
+    await withApi(createDependencies({ sessionStore }), async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/account/practice-metrics`, { headers: authHeaders() })
+      expect(response.status).toBe(200)
+      expect(response.headers.get('cache-control')).toBe('no-store, private')
+      expect(await response.json()).toEqual({ activity: {
+        totalSessions: 7,
+        completedSessions: 4,
+        cancelledSessions: 1,
+        failedSessions: 1,
+        inProgressSessions: 1,
+        lastActivityAt: '2026-12-19T10:30:00.000Z'
+      } })
+    })
+    expect(getPracticeActivitySummary).toHaveBeenCalledWith({
+      subjectId: 'learner-1', tenantId: 'tenant-a', role: 'learner'
+    })
+
+    const adminSessionStore = createSessionStore({
+      getActiveMemberships: vi.fn().mockResolvedValue([{
+        tenantId: 'tenant-a', role: 'customer_admin', sessionsEnabled: false,
+        responsesEnabled: false, audioTranscriptionAvailable: false
+      }]),
+      getPracticeActivitySummary
+    })
+    await withApi(createDependencies({ sessionStore: adminSessionStore }), async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/account/practice-metrics`, { headers: authHeaders() })
+      expect(response.status).toBe(403)
+    })
+    expect(getPracticeActivitySummary).toHaveBeenCalledOnce()
   })
 
   it('returns only the authenticated learner subject usage for the current UTC month', async () => {
@@ -1217,6 +1269,46 @@ describe('GPTMD API integrations', () => {
     expect(saveAudioSegment).not.toHaveBeenCalled()
   })
 
+  it('fails closed before speech quota charging or provider synthesis when shared capacity is unavailable', async () => {
+    const sessionId = randomBytes(32).toString('base64url')
+    const turnId = 'accepted-turn-123'
+    const getCurrentOwnedEncounter = vi.fn().mockResolvedValue({
+      sessionId,
+      transcript: [{ turnId, patientResponse: 'I have had pain since yesterday.' }],
+      patient: { presentationSettings: { provider: 'openai-audio-speech', voiceId: 'coral' } }
+    })
+    const sessionStore = createSessionStore({ getCurrentOwnedEncounter })
+    const chargeCharacters = vi.fn().mockResolvedValue('charged')
+    const systemSpeechStore: SystemSpeechStore = {
+      getPolicy: vi.fn(),
+      getUsageSummary: vi.fn(),
+      savePolicy: vi.fn(),
+      chargeCharacters
+    }
+    const synthesizePatientSpeech = vi.fn()
+    const providerCapacityStore = {
+      tryAcquire: vi.fn().mockRejectedValue(new Error('redis unavailable')),
+      release: vi.fn()
+    }
+
+    await withApi(createDependencies({
+      sessionStore, systemSpeechStore, synthesizePatientSpeech, providerCapacityStore
+    }), async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/sessions/${sessionId}/patient-speech`, {
+        method: 'POST', headers: authHeaders(), body: JSON.stringify({ turnId })
+      })
+      expect(response.status).toBe(503)
+      expect(response.headers.get('retry-after')).toBe('1')
+      expect(await response.json()).toEqual({
+        error: 'Patient speech capacity is unavailable; retry with the same turnId.'
+      })
+    })
+
+    expect(providerCapacityStore.tryAcquire).toHaveBeenCalledOnce()
+    expect(chargeCharacters).not.toHaveBeenCalled()
+    expect(synthesizePatientSpeech).not.toHaveBeenCalled()
+  })
+
   it('archives the generated patient audio under the accepted turn only after two-sided recording consent', async () => {
     const sessionId = randomBytes(32).toString('base64url')
     const turnId = 'accepted-turn-123'
@@ -1594,6 +1686,37 @@ describe('GPTMD API integrations', () => {
     })
   })
 
+  it('fails closed before session state work when shared provider admission is unavailable', async () => {
+    const submitPatientTurn = vi.fn()
+    const generatePatientTurn = vi.fn()
+    const sessionStore = createSessionStore({ submitPatientTurn })
+    const providerCapacityStore = {
+      tryAcquire: vi.fn().mockRejectedValue(new Error('redis unavailable')),
+      release: vi.fn()
+    }
+    await withApi(createDependencies({
+      sessionStore,
+      generatePatientTurn,
+      providerCapacityStore
+    }), async (baseUrl) => {
+      const response = await fetch(
+        `${baseUrl}/api/sessions/${randomBytes(32).toString('base64url')}/turns`,
+        {
+          method: 'POST', headers: authHeaders(),
+          body: JSON.stringify({ turnId: 'turn-shared-capacity-001', text: 'When did it begin?' })
+        }
+      )
+      expect(response.status).toBe(503)
+      expect(response.headers.get('retry-after')).toBe('1')
+      expect(await response.json()).toEqual({
+        error: 'Interactive response capacity is unavailable; retry with the same turnId.'
+      })
+      expect(providerCapacityStore.tryAcquire).toHaveBeenCalledOnce()
+      expect(submitPatientTurn).not.toHaveBeenCalled()
+      expect(generatePatientTurn).not.toHaveBeenCalled()
+    })
+  })
+
   it('returns a clear 429 and never generates a patient turn after reservation exhaustion', async () => {
     const generatePatientTurn = vi.fn(async (_context, _timing, reserve) => {
       await reserve?.(400, 1_024)
@@ -1827,6 +1950,30 @@ describe('GPTMD API integrations', () => {
       )
       expect(createTranscriptionCall).toHaveBeenCalledWith('v=0\\r\\n')
     })
+  })
+
+  it('fails closed before granting or creating realtime transcription when shared capacity is unavailable', async () => {
+    const createAudioTranscriptionGrant = vi.fn().mockResolvedValue({ grantId: 'audio-grant-test' })
+    const sessionStore = createSessionStore({ createAudioTranscriptionGrant })
+    const createTranscriptionCall = vi.fn()
+    const providerCapacityStore = {
+      tryAcquire: vi.fn().mockRejectedValue(new Error('redis unavailable')),
+      release: vi.fn()
+    }
+    await withApi(createDependencies({ sessionStore, createTranscriptionCall, providerCapacityStore }), async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/api/sessions/${randomBytes(32).toString('base64url')}/audio-transcription`, {
+        method: 'POST', headers: authHeaders(),
+        body: JSON.stringify({ consentVersion: 'gptmd-audio-transcription-v1', sdp: 'v=0\\r\\n' })
+      })
+      expect(response.status).toBe(503)
+      expect(response.headers.get('retry-after')).toBe('1')
+      expect(await response.json()).toEqual({
+        error: 'Voice transcription capacity is unavailable; retry the consented connection.'
+      })
+    })
+    expect(providerCapacityStore.tryAcquire).toHaveBeenCalledOnce()
+    expect(createAudioTranscriptionGrant).not.toHaveBeenCalled()
+    expect(createTranscriptionCall).not.toHaveBeenCalled()
   })
 
   it('persists only provider-reported transcription duration from the server observer', async () => {
