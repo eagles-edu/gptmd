@@ -7,6 +7,7 @@ import type { LivePatientState, PatientStateStore, ReadyPatientState } from '../
 import { createPostgresSessionStore } from '../../services/api/src/session-store.ts'
 import { derivePatientSetup } from '../../services/api/src/patient-setup.ts'
 import {
+  PatientScenarioProviderError,
   PATIENT_SCENARIO_PROMPT_VERSION,
   type GeneratedPatientScenario,
   type PatientScenarioVersionPins
@@ -733,6 +734,63 @@ describe('session entitlement authorization', () => {
 })
 
 describe('patient setup persistence coordination', () => {
+  it('audits completed scenario generation responses that omit provider usage', async () => {
+    const auditEvents: unknown[] = []
+    const stateStore: PatientStateStore = {
+      rememberOwnedSession: vi.fn(async () => undefined),
+      findOwnedSession: vi.fn(async () => null),
+      initialize: vi.fn(async () => undefined),
+      saveReady: vi.fn(async () => undefined),
+      read: vi.fn(async () => null),
+      acquireTurnLock: vi.fn(async () => true),
+      releaseTurnLock: vi.fn(async () => undefined),
+      appendAuditEvent: vi.fn(async (event) => { auditEvents.push(event) }),
+      appendProviderUsage: vi.fn(async () => undefined),
+      acceptTurn: vi.fn(async () => ({ status: 'missing_state' as const })),
+      recordTerminal: vi.fn(async () => 'missing_state' as const),
+      restore: vi.fn(async () => 'restored' as const)
+    }
+    const client = {
+      query: vi.fn(async (sql: string) => {
+        if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [], rowCount: 0 }
+        if (sql.includes('FROM app_sessions')) return {
+          rows: [{
+            session_id: sessionId, patient_profile_id: patientProfileId,
+            scenario_seed: 'r'.repeat(43), status: 'initializing', created_at: createdAt,
+            setup_idempotency_key_hash: null, sessions_enabled: true,
+            prompt_version: 'patient-scenario-prompt-v14', model_version: 'gpt-6-luna',
+            schema_version: 8, policy_version: 'patient-scenario-policy-v3'
+          }], rowCount: 1
+        }
+        if (sql.includes('FROM patient_scenarios')) return { rows: [], rowCount: 0 }
+        return { rows: [], rowCount: 1 }
+      }),
+      release: vi.fn()
+    } as unknown as PoolClient
+    const pool = { connect: vi.fn().mockResolvedValue(client) } as unknown as Pool
+    const store = createPostgresSessionStore(pool, stateStore)
+    const scenarioWithoutUsage = { ...generated, usage: null }
+
+    await expect(store.setupScenario(
+      principal, sessionId, 'setup-key', vi.fn().mockResolvedValue(scenarioWithoutUsage)
+    )).resolves.toMatchObject({ sessionId, status: 'ready' })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+
+    expect(auditEvents).toHaveLength(1)
+    expect(auditEvents[0]).toMatchObject({
+      sessionId, eventType: 'scenario_generation_provider_usage_missing',
+      payload: {
+        generationIdHash: createHash('sha256').update(`${sessionId}\0scenario_generation`).digest('hex'),
+        responseIdHash: createHash('sha256').update('openai\0resp_private').digest('hex'),
+        attemptCount: 1
+      }
+    })
+    const auditText = JSON.stringify(auditEvents[0])
+    for (const privateValue of ['Ari Nguyen', 'Pelvic pain', 'Endometriosis', 'resp_private']) {
+      expect(auditText).not.toContain(privateValue)
+    }
+  })
+
   it('initializes Redis before generation and binds the accepted profile and Conversation to both IDs', async () => {
     const order: string[] = []
     const savedState: ReadyPatientState[] = []
@@ -901,6 +959,7 @@ describe('patient setup persistence coordination', () => {
 
   it('marks an owned setup session failed when generation fails before activation', async () => {
     const updates: Array<{ sql: string; values: unknown[] | undefined }> = []
+    const auditEvents: unknown[] = []
     const client = {
       query: vi.fn(async (sql: string, values?: unknown[]) => {
         if (sql === 'BEGIN' || sql === 'ROLLBACK') return { rows: [], rowCount: 0 }
@@ -923,20 +982,33 @@ describe('patient setup persistence coordination', () => {
       rememberOwnedSession: vi.fn(async () => undefined),
       initialize: vi.fn(async () => undefined),
       saveReady: vi.fn(), read: vi.fn(), acquireTurnLock: vi.fn(), releaseTurnLock: vi.fn(),
+      appendAuditEvent: vi.fn(async (event) => { auditEvents.push(event) }),
       acceptTurn: vi.fn(), recordTerminal: vi.fn(), restore: vi.fn()
     } as unknown as PatientStateStore
     const store = createPostgresSessionStore(pool, stateStore)
-    const setupError = new Error('scenario provider failed')
+    const setupError = new PatientScenarioProviderError(
+      [], false, { name: 'APITimeoutError' }, 'response_stream', 2
+    )
 
     await expect(store.setupScenario(
       principal, sessionId, 'setup-key', vi.fn().mockRejectedValue(setupError)
     )).rejects.toBe(setupError)
+    await new Promise<void>((resolve) => setImmediate(resolve))
 
     expect(updates).toHaveLength(1)
     expect(updates[0]?.sql).toContain("status = 'failed'")
     expect(updates[0]?.sql).toContain("status = 'initializing'")
     expect(updates[0]?.values).toEqual([sessionId, principal.tenantId, principal.subjectId])
     expect(stateStore.saveReady).not.toHaveBeenCalled()
+    expect(auditEvents).toHaveLength(1)
+    expect(auditEvents[0]).toMatchObject({
+      sessionId, eventType: 'scenario_generation_failure',
+      payload: {
+        generationIdHash: createHash('sha256').update(`${sessionId}\0scenario_generation`).digest('hex'),
+        failureStage: 'response_stream', attemptCount: 2
+      }
+    })
+    expect(JSON.stringify(auditEvents[0])).not.toContain(setupError.message)
     expect(client.release).toHaveBeenCalledOnce()
   })
 
@@ -1228,7 +1300,8 @@ describe('serialized patient turns', () => {
   it('rejects model-injected actions, findings, and results and commits only a safe clarification', async () => {
     let failAuditWrite!: (error: Error) => void
     const auditWritePending = new Promise<void>((_resolve, reject) => { failAuditWrite = reject })
-    const appendAuditEvent = vi.fn(() => auditWritePending)
+    const appendAuditEvent = vi.fn((event: { eventType: string }) =>
+      event.eventType === 'patient_turn_validation_failure' ? auditWritePending : Promise.resolve())
     const stateStore = {
       initialize: vi.fn(), saveReady: vi.fn(),
       read: vi.fn(async () => ({
@@ -1294,13 +1367,28 @@ describe('serialized patient turns', () => {
     }), [], undefined)
     expect(stateStore.releaseTurnLock).toHaveBeenCalledOnce()
     await new Promise<void>((resolve) => setImmediate(resolve))
-    expect(appendAuditEvent).toHaveBeenCalledOnce()
+    expect(appendAuditEvent).toHaveBeenCalledTimes(3)
+    const auditEvents = appendAuditEvent.mock.calls.map(([event]) => event)
+    expect(auditEvents).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        sessionId, eventType: 'patient_turn_provider_usage_missing',
+        payload: { turnIdHash: createHash('sha256').update('turn-0001').digest('hex'), attemptCount: 1 }
+      }),
+      expect.objectContaining({
+        sessionId, eventType: 'patient_turn_provider_usage_missing',
+        payload: { turnIdHash: createHash('sha256').update('turn-0001').digest('hex'), attemptCount: 2 }
+      }),
+      expect.objectContaining({
+        sessionId, eventType: 'patient_turn_validation_failure',
+        payload: { turnIdHash: createHash('sha256').update('turn-0001').digest('hex'), attemptCount: 2 }
+      })
+    ]))
     expect(appendAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
       sessionId,
       eventType: 'patient_turn_validation_failure',
       payload: { turnIdHash: createHash('sha256').update('turn-0001').digest('hex'), attemptCount: 2 }
     }))
-    expect(JSON.stringify(appendAuditEvent.mock.calls[0]?.[0])).not.toContain('Do you have a fever?')
+    expect(JSON.stringify(auditEvents)).not.toContain('Do you have a fever?')
     failAuditWrite(new Error('Do you have a fever? sk-test-cookie-audio-sentinel'))
     await new Promise<void>((resolve) => setImmediate(resolve))
     expect(recordHandoffTiming).toHaveBeenCalledWith('audit_event_enqueue', expect.any(Number))

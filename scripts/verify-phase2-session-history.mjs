@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { spawn } from 'node:child_process'
 import { createServer as createNetServer } from 'node:net'
+import { fileURLToPath } from 'node:url'
 import { chromium } from '@playwright/test'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { parseEnv } from 'node:util'
@@ -21,6 +22,7 @@ import { createPostgresSessionArchiveStore, createSessionArchiveWorker } from '.
 import { createPostgresConsumerTokenCatalogStore } from '../services/api/src/consumer-token-catalog.ts'
 import { createPostgresTokenEntitlementStore } from '../services/api/src/token-entitlements.ts'
 import { createSessionEventWorker } from '../services/api/src/session-event-worker.ts'
+import { createSessionCommitMetrics } from '../services/api/src/session-commit-metrics.ts'
 import { createSessionIdentityVerificationWorker } from '../services/api/src/session-identity-verification-worker.ts'
 import { PATIENT_TURN_SCHEMA_VERSION } from '../services/api/src/session-contracts.ts'
 import { makePainEpisode } from '../tests/fixtures/pain-episodes.ts'
@@ -122,6 +124,76 @@ async function getFreePort() {
   return port
 }
 
+async function runRedisLockWorker(sessionId, ownerToken, database) {
+  const workerSource = `
+    import { createClient } from 'redis'
+    import { createRedisPatientStateStore } from './src/patient-state-store.ts'
+
+    const client = createClient({
+      url: process.env.GPTMD_PHASE2_REDIS_URL,
+      socket: { connectTimeout: 5_000, reconnectStrategy: false }
+    })
+    client.on('error', () => undefined)
+    try {
+      await client.connect()
+      await client.sendCommand(['SELECT', process.env.GPTMD_PHASE2_REDIS_DATABASE])
+      const store = createRedisPatientStateStore(client)
+      const acquired = await store.acquireTurnLock(
+        process.env.GPTMD_PHASE2_LOCK_SESSION_ID,
+        process.env.GPTMD_PHASE2_LOCK_OWNER_TOKEN
+      )
+      if (acquired) {
+        await store.releaseTurnLock(
+          process.env.GPTMD_PHASE2_LOCK_SESSION_ID,
+          process.env.GPTMD_PHASE2_LOCK_OWNER_TOKEN
+        )
+      }
+      process.stdout.write(JSON.stringify({ acquired }))
+    } finally {
+      if (client.isOpen) await client.quit()
+    }
+  `
+  const child = spawn(
+    process.execPath,
+    ['--import', 'tsx', '--input-type=module', '-e', workerSource],
+    {
+      cwd: fileURLToPath(new URL('../services/api/', import.meta.url)),
+      env: {
+        ...process.env,
+        GPTMD_PHASE2_REDIS_URL: isolatedRedisUrl,
+        GPTMD_PHASE2_REDIS_DATABASE: String(database),
+        GPTMD_PHASE2_LOCK_SESSION_ID: sessionId,
+        GPTMD_PHASE2_LOCK_OWNER_TOKEN: ownerToken
+      },
+      stdio: ['ignore', 'pipe', 'ignore']
+    }
+  )
+  let output = ''
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', (chunk) => { output = `${output}${chunk}`.slice(-1024) })
+  return await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => child.kill('SIGTERM'), 15_000)
+    child.once('error', () => {
+      clearTimeout(timeout)
+      reject(new Error('Independent Redis lock worker could not start'))
+    })
+    child.once('close', (code) => {
+      clearTimeout(timeout)
+      if (code !== 0) {
+        reject(new Error('Independent Redis lock worker failed'))
+        return
+      }
+      try {
+        const result = JSON.parse(output)
+        if (typeof result.acquired !== 'boolean') throw new Error('invalid worker result')
+        resolve(result)
+      } catch {
+        reject(new Error('Independent Redis lock worker returned an invalid result'))
+      }
+    })
+  })
+}
+
 async function waitForHttpsServer(port, child) {
   const startedAt = Date.now()
   while (Date.now() - startedAt < 30_000) {
@@ -155,6 +227,7 @@ async function buildNuxtForVerifier() {
 
 const env = parseEnv(await readFile(new URL('../.env', import.meta.url), 'utf8'))
 if (!env.DATABASE_URL || !env.REDIS_URL) throw new Error('DATABASE_URL and REDIS_URL are required')
+const isolatedRedisUrl = process.env.GPTMD_PHASE2_REDIS_URL ?? env.REDIS_URL
 
 const apiPort = await getFreePort()
 const supabasePort = await getFreePort()
@@ -169,7 +242,7 @@ console.error('[phase2-verify] Building the isolated Nuxt browser fixture.')
 await buildNuxtForVerifier()
 console.error('[phase2-verify] Nuxt fixture build completed.')
 
-const redis = createClient({ url: process.env.GPTMD_PHASE2_REDIS_URL ?? env.REDIS_URL })
+const redis = createClient({ url: isolatedRedisUrl })
 redis.on('error', () => undefined)
 console.error('[phase2-verify] Connecting to the isolated Redis database.')
 await redis.connect()
@@ -221,6 +294,9 @@ let testPool
 let sessionId
 let patientProfileId
 let apiServer
+let apiReplicaServer
+let apiReplicaRedis
+let apiReplicaPool
 let jwksServer
 let browserServer
 console.error('[phase2-verify] Creating the disposable PostgreSQL database.')
@@ -446,8 +522,71 @@ try {
   }
 
   const stateStore = createRedisPatientStateStore(redis)
+  const replicaRedis = redis.duplicate()
+  replicaRedis.on('error', () => undefined)
+  const replicaStateStore = createRedisPatientStateStore(replicaRedis)
+  const coordinationSessionId = randomBytes(32).toString('base64url')
+  const firstReplicaToken = randomUUID()
+  const secondReplicaToken = randomUUID()
+  let firstReplicaOwnsLock = false
+  let secondReplicaOwnsLock = false
+  try {
+    await replicaRedis.connect()
+    await replicaRedis.sendCommand(['SELECT', String(isolatedRedisDatabase)])
+    const firstLockStartedAt = performance.now()
+    firstReplicaOwnsLock = await stateStore.acquireTurnLock(coordinationSessionId, firstReplicaToken)
+    const firstLockDurationMs = performance.now() - firstLockStartedAt
+    if (!firstReplicaOwnsLock) throw new Error('The first Redis client could not acquire a new session lock')
+
+    const contentionStartedAt = performance.now()
+    const secondReplicaAcquiredWhileHeld = await replicaStateStore.acquireTurnLock(
+      coordinationSessionId, secondReplicaToken
+    )
+    const contentionDurationMs = performance.now() - contentionStartedAt
+    if (secondReplicaAcquiredWhileHeld) {
+      secondReplicaOwnsLock = true
+      throw new Error('An independent Redis client acquired a session lock already held by another instance')
+    }
+
+    await stateStore.releaseTurnLock(coordinationSessionId, firstReplicaToken)
+    firstReplicaOwnsLock = false
+    secondReplicaOwnsLock = await replicaStateStore.acquireTurnLock(coordinationSessionId, secondReplicaToken)
+    if (!secondReplicaOwnsLock) throw new Error('An independent Redis client could not acquire the lock after release')
+    await replicaStateStore.releaseTurnLock(coordinationSessionId, secondReplicaToken)
+    secondReplicaOwnsLock = false
+    firstReplicaOwnsLock = await stateStore.acquireTurnLock(coordinationSessionId, firstReplicaToken)
+    if (!firstReplicaOwnsLock) throw new Error('The parent process could not reacquire its released session lock')
+    const processContender = await runRedisLockWorker(
+      coordinationSessionId, randomUUID(), isolatedRedisDatabase
+    )
+    if (processContender.acquired) {
+      throw new Error('A separate Node process acquired a session lock held by the parent process')
+    }
+    await stateStore.releaseTurnLock(coordinationSessionId, firstReplicaToken)
+    firstReplicaOwnsLock = false
+    const processRetry = await runRedisLockWorker(
+      coordinationSessionId, randomUUID(), isolatedRedisDatabase
+    )
+    if (!processRetry.acquired) {
+      throw new Error('A separate Node process could not acquire the session lock after parent release')
+    }
+    console.error(`[phase2-verify] Independent Redis connections serialized a session lock (acquire ${firstLockDurationMs.toFixed(3)} ms; contended attempt ${contentionDurationMs.toFixed(3)} ms); a separate Node process was denied while held and acquired after release.`)
+  } finally {
+    if (firstReplicaOwnsLock) await stateStore.releaseTurnLock(coordinationSessionId, firstReplicaToken)
+    if (secondReplicaOwnsLock) await replicaStateStore.releaseTurnLock(coordinationSessionId, secondReplicaToken)
+    if (replicaRedis.isOpen) await replicaRedis.quit()
+  }
   const principal = { tenantId, subjectId, role: 'learner' }
-  const sessionStore = createPostgresSessionStore(testPool, stateStore)
+  const sessionCommitMetrics = createSessionCommitMetrics()
+  const runtimeMetricSamples = []
+  const recordRuntimeMetric = (operation, elapsedMs) => {
+    runtimeMetricSamples.push({ operation, elapsedMs })
+    sessionCommitMetrics.record(operation, elapsedMs)
+  }
+  let benchmarkPatientProfileId = null
+  const sessionStore = createPostgresSessionStore(testPool, stateStore, {
+    recordHandoffTiming: recordRuntimeMetric
+  })
   const setupScenario = sessionStore.setupScenario.bind(sessionStore)
   let concurrentSetupIdempotencyKey = null
   let concurrentSetupCallCount = 0
@@ -547,7 +686,16 @@ try {
   let scenarioGenerationCount = 0
   const patientTurnGenerationCounts = new Map()
   const generatedScenarios = new Map()
-  apiServer = createApiApp({
+  let holdNextPatientTurn = false
+  let resolvePatientTurnGenerationStarted
+  let releasePatientTurnGeneration
+  const patientTurnGenerationStarted = new Promise((resolve) => {
+    resolvePatientTurnGenerationStarted = resolve
+  })
+  const patientTurnGenerationGate = new Promise((resolve) => {
+    releasePatientTurnGeneration = resolve
+  })
+  const apiDependencies = {
     redis: { get isOpen() { return redis.isOpen }, connect: () => redis.connect(), ping: () => redis.ping() },
     postgres: { query: () => testPool.query('SELECT 1') },
     openaiConfigured: true,
@@ -584,31 +732,39 @@ try {
       }
     },
     generatePatientTurn: async (context, _recordTiming, reserveTokens) => {
+      const benchmarkTurn = context.scenarioId === benchmarkPatientProfileId
       if (context.versions.schemaVersion !== PATIENT_TURN_SCHEMA_VERSION ||
           !context.conversationId?.startsWith('verification-conversation') ||
-          context.learnerMessage !== 'What is your biggest concern?') {
+          (!benchmarkTurn && context.learnerMessage !== 'What is your biggest concern?')) {
         throw new Error('The patient-turn route did not receive the pinned scenario Conversation and learner question')
       }
       const conversationTurnCount = (patientTurnGenerationCounts.get(context.conversationId) ?? 0) + 1
       patientTurnGenerationCounts.set(context.conversationId, conversationTurnCount)
+      if (holdNextPatientTurn) {
+        holdNextPatientTurn = false
+        resolvePatientTurnGenerationStarted()
+        await patientTurnGenerationGate
+      }
       const usage = context.conversationId === 'verification-conversation'
         ? { provider: 'openai', ...patientTurnUsage }
         : { provider: 'openai', ...patientTurnUsage, responseId: `${patientTurnUsage.responseId}-${context.scenarioId}` }
-      const reservation = await reserveTokens?.(120, 1_024)
-      await reservation?.settle(usage.responseId, usage.totalTokens)
+      if (!benchmarkTurn) {
+        const reservation = await reserveTokens?.(120, 1_024)
+        await reservation?.settle(usage.responseId, usage.totalTokens)
+      }
       return {
         responseId: usage.responseId,
         provider: 'openai',
         output: {
           patientResponse: 'I am worried about what is causing the pain.',
           proposedFacts: [],
-          historyCoverage: ['patientConcern'],
-          disclosedHistoryFields: ['patientConcern'],
+          historyCoverage: benchmarkTurn ? [] : ['patientConcern'],
+          disclosedHistoryFields: benchmarkTurn ? [] : ['patientConcern'],
           painHistoryCoverage: [],
           painDisclosures: [],
           proposedPainFacts: []
         },
-        providerUsage: usage
+        providerUsage: benchmarkTurn ? null : usage
       }
     },
     createTranscriptionCall: null,
@@ -616,13 +772,42 @@ try {
     model: 'gpt-6-luna',
     jwt: { secret: null, issuer: testIssuer, audience: 'authenticated', jwksUrl },
     sessionStore,
+    recordSessionCommitTiming: recordRuntimeMetric,
     requestRateLimitStore: createRedisRequestRateLimitStore(redis),
     allowedOrigins: [webOrigin]
-  }).listen(apiPort, '127.0.0.1')
+  }
+  apiServer = createApiApp(apiDependencies).listen(apiPort, '127.0.0.1')
   await once(apiServer, 'listening')
   const address = apiServer.address()
   if (!address || typeof address === 'string') throw new Error('Setup verification API did not bind to a TCP port')
   if (address.port !== apiPort) throw new Error('Setup verification API bound to an unexpected port')
+  const apiReplicaPort = await getFreePort()
+  const apiReplicaBase = `http://127.0.0.1:${apiReplicaPort}`
+  apiReplicaRedis = redis.duplicate()
+  apiReplicaRedis.on('error', () => undefined)
+  await apiReplicaRedis.connect()
+  await apiReplicaRedis.sendCommand(['SELECT', String(isolatedRedisDatabase)])
+  apiReplicaPool = new Pool({ connectionString: testUrl.toString(), max: 4 })
+  const apiReplicaProviderTokenReservations = createPostgresProviderTokenReservationStore(apiReplicaPool)
+  const apiReplicaDependencies = {
+    ...apiDependencies,
+    redis: {
+      get isOpen() { return apiReplicaRedis.isOpen },
+      connect: () => apiReplicaRedis.connect(),
+      ping: () => apiReplicaRedis.ping()
+    },
+    postgres: { query: () => apiReplicaPool.query('SELECT 1') },
+    authSessionStore: createPostgresAuthSessionStore(apiReplicaPool),
+    reserveProviderTokens: (input) => apiReplicaProviderTokenReservations.reserve(input),
+    sessionArchiveStore: createPostgresSessionArchiveStore(apiReplicaPool),
+    tokenEntitlementStore: createPostgresTokenEntitlementStore(apiReplicaPool),
+    sessionStore: createPostgresSessionStore(
+      apiReplicaPool, createRedisPatientStateStore(apiReplicaRedis)
+    ),
+    requestRateLimitStore: createRedisRequestRateLimitStore(apiReplicaRedis)
+  }
+  apiReplicaServer = createApiApp(apiReplicaDependencies).listen(apiReplicaPort, '127.0.0.1')
+  await once(apiReplicaServer, 'listening')
   const authHeaders = { authorization: `Bearer ${token}`, 'x-gptmd-tenant-id': tenantId }
   const membershipsResponse = await fetch(`${apiBase}/api/account/tenants`, {
     headers: { authorization: `Bearer ${token}` }
@@ -871,19 +1056,38 @@ try {
   await assertPersistedStreamEntriesWereTrimmed('setup usage')
   const turnId = `turn-${randomBytes(6).toString('hex')}`
   const learnerMessage = 'What is your biggest concern?'
-  const submitTurn = (text = learnerMessage) => fetch(`${apiBase}/api/sessions/${sessionId}/turns`, {
+  const submitTurn = (text = learnerMessage, base = apiBase) => fetch(`${base}/api/sessions/${sessionId}/turns`, {
     method: 'POST',
     headers: { ...authHeaders, 'content-type': 'application/json' },
     body: JSON.stringify({ turnId, text, modality: 'realtime_transcription' })
   })
-  const acceptedTurnResponse = await submitTurn()
+  holdNextPatientTurn = true
+  const firstReplicaTurn = submitTurn()
+  let replicaContentionMs
+  try {
+    await Promise.race([
+      patientTurnGenerationStarted,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('First API replica did not reach the provider stub')), 3_000))
+    ])
+    const replicaContentionStartedAt = performance.now()
+    const replicaContentionResponse = await submitTurn(learnerMessage, apiReplicaBase)
+    replicaContentionMs = performance.now() - replicaContentionStartedAt
+    const replicaContention = await replicaContentionResponse.json()
+    if (replicaContentionResponse.status !== 409 ||
+        replicaContention.error !== 'Another turn is being processed for this session') {
+      throw new Error('The independent API application instance did not observe the shared Redis turn lock')
+    }
+  } finally {
+    releasePatientTurnGeneration()
+  }
+  const acceptedTurnResponse = await firstReplicaTurn
   const acceptedTurnResult = await acceptedTurnResponse.json()
   if (acceptedTurnResponse.status !== 200 || acceptedTurnResult.turnId !== turnId ||
       acceptedTurnResult.text !== 'I am worried about what is causing the pain.' ||
       acceptedTurnResult.addonSpendNotice !== true) {
     throw new Error(`Authenticated Express turn route returned status ${acceptedTurnResponse.status}: ${JSON.stringify(acceptedTurnResult)}`)
   }
-  const duplicateTurnResponse = await submitTurn()
+  const duplicateTurnResponse = await submitTurn(learnerMessage, apiReplicaBase)
   const duplicateTurnResult = await duplicateTurnResponse.json()
   if (duplicateTurnResponse.status !== 200 || JSON.stringify(duplicateTurnResult) !== JSON.stringify(acceptedTurnResult) ||
       patientTurnGenerationCounts.get('verification-conversation') !== 1) {
@@ -893,6 +1097,7 @@ try {
   if (conflictingTurnResponse.status !== 409 || patientTurnGenerationCounts.get('verification-conversation') !== 1) {
     throw new Error('Reusing an API turn ID with different learner input was not rejected before generation')
   }
+  console.error(`[phase2-verify] Two independent API application instances shared PostgreSQL and separate Redis clients: the second instance observed the first instance's in-flight per-session turn lock in ${replicaContentionMs.toFixed(3)} ms and returned the saved idempotent retry after commit.`)
   const acknowledgedNoticeResponse = await fetch(
     `${apiBase}/api/sessions/${sessionId}/addon-spend-notice/acknowledge`,
     { method: 'POST', headers: authHeaders }
@@ -1096,7 +1301,7 @@ try {
   }
 
   const auditEvent = {
-    eventId: randomUUID(), sessionId, eventType: 'patient_turn_validation_failure',
+    eventId: randomUUID(), sessionId, eventType: 'patient_turn_provider_usage_missing',
     occurredAt: new Date().toISOString(),
     payload: { turnIdHash: createHash('sha256').update(`failed-${randomUUID()}`).digest('hex'), attemptCount: 2 }
   }
@@ -1111,6 +1316,35 @@ try {
       durableAudit.rows[0]?.event_type !== auditEvent.eventType ||
       durableAudit.rows[0]?.attempt_count !== auditEvent.payload.attemptCount) {
     throw new Error('Turn audit metadata did not persist through the Redis worker')
+  }
+
+  const scenarioAuditEvent = {
+    eventId: randomUUID(), sessionId,
+    eventType: 'scenario_generation_provider_usage_missing',
+    occurredAt: new Date().toISOString(),
+    payload: {
+      generationIdHash: createHash('sha256').update(`generation-${randomUUID()}`).digest('hex'),
+      responseIdHash: createHash('sha256').update(`response-${randomUUID()}`).digest('hex'),
+      attemptCount: 1
+    }
+  }
+  await stateStore.appendAuditEvent(scenarioAuditEvent)
+  if (await worker.processOnce() !== 1) {
+    throw new Error('Event worker did not persist the scenario-generation audit event')
+  }
+  const durableScenarioAudit = await testPool.query(
+    `SELECT session_id, generation_id_hash, response_id_hash, event_type,
+            failure_stage, attempt_count
+     FROM session_scenario_generation_audits WHERE audit_id = $1`,
+    [scenarioAuditEvent.eventId]
+  )
+  if (durableScenarioAudit.rows[0]?.session_id !== sessionId ||
+      durableScenarioAudit.rows[0]?.generation_id_hash !== scenarioAuditEvent.payload.generationIdHash ||
+      durableScenarioAudit.rows[0]?.response_id_hash !== scenarioAuditEvent.payload.responseIdHash ||
+      durableScenarioAudit.rows[0]?.event_type !== scenarioAuditEvent.eventType ||
+      durableScenarioAudit.rows[0]?.failure_stage !== null ||
+      durableScenarioAudit.rows[0]?.attempt_count !== scenarioAuditEvent.payload.attemptCount) {
+    throw new Error('Scenario-generation audit metadata did not persist through the Redis worker')
   }
 
   if (await sessionStore.beginAssessment(principal, sessionId) !== 'assessment') {
@@ -1204,14 +1438,26 @@ try {
     eventType: 'terminal', occurredAt: new Date(terminalRecord.occurred_at).toISOString(),
     payload: terminalRecord.payload
   }
-  const expectedRedisExpiry = Math.floor(Date.parse(terminalEnvelope.occurredAt) / 1000) + 20 * 60
+  const expectedRedisExpiryMs = Date.parse(terminalEnvelope.occurredAt) + 20 * 60 * 1000
+  const terminalExpiryOutbox = await testPool.query(
+    `SELECT x.expires_at, x.applied_at, o.occurred_at
+     FROM session_expiry_outbox x
+     JOIN session_outcomes o USING (session_id, terminal_event_id)
+     WHERE x.session_id = $1 AND x.terminal_event_id = $2`,
+    [sessionId, terminalRecord.event_id]
+  )
+  const terminalExpiryRow = terminalExpiryOutbox.rows[0]
+  if (terminalExpiryOutbox.rows.length !== 1 || !terminalExpiryRow?.applied_at ||
+      Date.parse(terminalExpiryRow.expires_at) !== Date.parse(terminalExpiryRow.occurred_at) + 20 * 60 * 1000) {
+    throw new Error('Terminal expiry outbox did not persist and apply the exact terminal-time +20-minute deadline')
+  }
   const terminalRedisKeys = [
     `gptmd:session:${sessionId}`, `gptmd:patient:${patientProfileId}`, `gptmd:retries:${sessionId}`
   ]
   const committedTerminalExpiries = await Promise.all(terminalRedisKeys.map(async (key) =>
-    Number(await redis.sendCommand(['EXPIRETIME', key]))
+    Number(await redis.sendCommand(['PEXPIRETIME', key]))
   ))
-  if (committedTerminalExpiries.some((expiresAt) => expiresAt !== expectedRedisExpiry)) {
+  if (committedTerminalExpiries.some((expiresAt) => expiresAt !== expectedRedisExpiryMs)) {
     throw new Error('Terminal Redis keys do not expire at the exact terminal time +20 minutes')
   }
   await redis.sendCommand(['XADD', streamKey, '*', 'event', JSON.stringify(terminalEnvelope)])
@@ -1402,10 +1648,42 @@ try {
   const redisTtl = Number(await redis.sendCommand(['TTL', `gptmd:session:${sessionId}`]))
   if (redisTtl < 1 || redisTtl > 20 * 60) throw new Error('Recovered terminal Redis state has the wrong expiry')
   const recoveredTerminalExpiries = await Promise.all(terminalRedisKeys.map(async (key) =>
-    Number(await redis.sendCommand(['EXPIRETIME', key]))
+    Number(await redis.sendCommand(['PEXPIRETIME', key]))
   ))
-  if (recoveredTerminalExpiries.some((expiresAt) => expiresAt !== expectedRedisExpiry)) {
+  if (recoveredTerminalExpiries.some((expiresAt) => expiresAt !== expectedRedisExpiryMs)) {
     throw new Error('Recovered terminal Redis keys do not share the exact terminal time +20-minute expiry')
+  }
+  const resetTerminalExpiry = await testPool.query(
+    `UPDATE session_expiry_outbox SET applied_at = NULL
+     WHERE session_id = $1 AND terminal_event_id = $2`,
+    [sessionId, terminalRecord.event_id]
+  )
+  if (resetTerminalExpiry.rowCount !== 1 || await worker.processOnce() !== 0) {
+    throw new Error('The PostgreSQL expiry outbox did not replay without a Redis stream event')
+  }
+  const replayedTerminalExpiry = await testPool.query(
+    `SELECT expires_at, applied_at FROM session_expiry_outbox
+     WHERE session_id = $1 AND terminal_event_id = $2`,
+    [sessionId, terminalRecord.event_id]
+  )
+  const replayedExpiryRow = replayedTerminalExpiry.rows[0]
+  const replayedExpiryMs = replayedExpiryRow?.expires_at instanceof Date
+    ? replayedExpiryRow.expires_at.getTime()
+    : Date.parse(replayedExpiryRow?.expires_at)
+  const expectedOutboxExpiryMs = Date.parse(terminalEnvelope.occurredAt) + 20 * 60 * 1000
+  if (replayedTerminalExpiry.rows.length !== 1 || !replayedExpiryRow?.applied_at ||
+      replayedExpiryMs !== expectedOutboxExpiryMs) {
+    throw new Error(
+      `Terminal expiry replay state was invalid (rows=${replayedTerminalExpiry.rows.length}, ` +
+      `applied=${Boolean(replayedExpiryRow?.applied_at)}, ` +
+      `deadline_matches=${replayedExpiryMs === expectedOutboxExpiryMs})`
+    )
+  }
+  const replayedRedisExpiries = await Promise.all(terminalRedisKeys.map(async (key) =>
+    Number(await redis.sendCommand(['PEXPIRETIME', key]))
+  ))
+  if (replayedRedisExpiries.some((expiresAt) => expiresAt !== expectedRedisExpiryMs)) {
+    throw new Error('PostgreSQL outbox replay did not reapply the exact terminal Redis expiry')
   }
 
   const { key, cert } = getE2ECertificate()
@@ -1709,7 +1987,10 @@ try {
             (SELECT count(*)::int FROM session_events e
              WHERE e.session_id = s.session_id AND e.event_type = 'terminal') AS terminal_events,
             (SELECT count(*)::int FROM session_archive_jobs j WHERE j.session_id = s.session_id) AS archive_jobs,
-            (SELECT count(*)::int FROM app_assessment_drafts d WHERE d.session_id = s.session_id) AS assessment_drafts
+            (SELECT count(*)::int FROM app_assessment_drafts d WHERE d.session_id = s.session_id) AS assessment_drafts,
+            (SELECT count(*)::int FROM session_expiry_outbox x
+             WHERE x.session_id = s.session_id AND x.terminal_event_id = o.terminal_event_id
+               AND x.applied_at IS NOT NULL AND x.expires_at = o.occurred_at + interval '20 minutes') AS expiry_rows
      FROM app_sessions s JOIN session_outcomes o USING (session_id)
      WHERE s.session_id = $1`,
     [browserSessionId]
@@ -1719,8 +2000,9 @@ try {
       Number(cancelledSession.rows[0]?.final_turn_sequence) !== 1 ||
       Number(cancelledSession.rows[0]?.terminal_events) !== 1 ||
       Number(cancelledSession.rows[0]?.archive_jobs) !== 1 ||
-      Number(cancelledSession.rows[0]?.assessment_drafts) !== 0) {
-    throw new Error('Cancellation did not persist one terminal outcome/archive job and remove its assessment draft')
+      Number(cancelledSession.rows[0]?.assessment_drafts) !== 0 ||
+      Number(cancelledSession.rows[0]?.expiry_rows) !== 1) {
+    throw new Error('Cancellation did not persist one terminal outcome/archive job/expiry reconciliation and remove its assessment draft')
   }
 
   const anthropicCreatedResponse = await fetch(`${apiBase}/api/sessions`, {
@@ -1824,6 +2106,118 @@ try {
     throw new Error('Anthropic scenario and first-turn usage were not persisted with explicit provider attribution')
   }
 
+  const handoffProbeCount = 60
+  const handoffProbeGrantId = `verify-handoff-addon-${randomBytes(6).toString('hex')}`
+  const handoffProbeGrantTime = new Date()
+  await testPool.query(
+    `INSERT INTO gptmd_token_entitlement_grants (
+       grant_id, account_scope, subject_id, bucket_kind, source_kind, source_reference,
+       granted_tokens, granted_at, valid_from, renewal_at, expires_at, granted_by
+     ) VALUES ($1, 'consumer', $2, 'addon', 'verified_purchase', $3,
+               100000, $4::timestamptz, $4::timestamptz, NULL,
+               $4::timestamptz + interval '365 days', 'phase2-system-admin')`,
+    [handoffProbeGrantId, subjectId, `verify-handoff-purchase-${handoffProbeGrantId}`, handoffProbeGrantTime]
+  )
+  const handoffProbeCreateKey = `verify-handoff-probe-${randomBytes(6).toString('hex')}`
+  const handoffProbeCreatedResponse = await fetch(`${apiBase}/api/sessions`, {
+    method: 'POST', headers: { ...authHeaders, 'idempotency-key': handoffProbeCreateKey }
+  })
+  const handoffProbeCreated = await handoffProbeCreatedResponse.json()
+  if (handoffProbeCreatedResponse.status !== 201 ||
+      typeof handoffProbeCreated.sessionId !== 'string') {
+    throw new Error('Could not create the isolated authenticated session for handoff measurement')
+  }
+  const handoffProbeSetupResponse = await fetch(
+    `${apiBase}/api/sessions/${handoffProbeCreated.sessionId}/setup`,
+    { method: 'POST', headers: { ...authHeaders, 'idempotency-key': `setup-${handoffProbeCreateKey}` } }
+  )
+  const handoffProbeSetup = await handoffProbeSetupResponse.json()
+  if (handoffProbeSetupResponse.status !== 200 || handoffProbeSetup.status !== 'ready') {
+    throw new Error('The isolated handoff-measurement session did not become ready')
+  }
+  const handoffProbeIdentity = await testPool.query(
+    `SELECT patient_profile_id FROM app_sessions WHERE session_id = $1`,
+    [handoffProbeCreated.sessionId]
+  )
+  benchmarkPatientProfileId = handoffProbeIdentity.rows[0]?.patient_profile_id ?? null
+  if (typeof benchmarkPatientProfileId !== 'string') {
+    throw new Error('The isolated handoff-measurement session has no patient identity binding')
+  }
+
+  sessionCommitMetrics.flush()
+  const handoffSamplesBefore = runtimeMetricSamples.filter(
+    (sample) => sample.operation === 'audit_event_enqueue'
+  ).length
+  const handoffProbeStartedAt = runtimeMetricSamples.length
+  for (let index = 0; index < handoffProbeCount; index += 1) {
+    const turnId = `handoff-probe-${String(index + 1).padStart(3, '0')}-${randomBytes(4).toString('hex')}`
+    const response = await fetch(`${apiBase}/api/sessions/${handoffProbeCreated.sessionId}/turns`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        turnId,
+        text: `Synthetic performance probe ${String(index + 1).padStart(3, '0')}`,
+        modality: 'typed'
+      })
+    })
+    const result = await response.json()
+    if (response.status !== 200 || result.turnId !== turnId) {
+      throw new Error(`Authenticated handoff-measurement turn ${index + 1} failed with HTTP ${response.status}`)
+    }
+  }
+  const handoffDeadline = Date.now() + 10_000
+  while (runtimeMetricSamples.filter(
+    (sample) => sample.operation === 'audit_event_enqueue'
+  ).length - handoffSamplesBefore < handoffProbeCount && Date.now() < handoffDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  const handoffProbeSamples = runtimeMetricSamples.slice(handoffProbeStartedAt)
+  const summarizeRuntimeMetric = (operation) => {
+    const values = handoffProbeSamples
+      .filter((sample) => sample.operation === operation)
+      .map((sample) => sample.elapsedMs)
+      .sort((left, right) => left - right)
+    const percentile = (rank) => values[Math.max(0, Math.ceil(values.length * rank) - 1)] ?? null
+    return {
+      sampleCount: values.length,
+      atOrAbove5Ms: values.filter((value) => value >= 5).length,
+      p50Ms: percentile(0.5),
+      p95Ms: percentile(0.95),
+      maxMs: values.at(-1) ?? null
+    }
+  }
+  const handoffProbeMetrics = {
+    turns: handoffProbeCount,
+    redisStateEventCommit: summarizeRuntimeMetric('turn'),
+    asynchronousAuditStreamAppend: summarizeRuntimeMetric('audit_event_enqueue')
+  }
+  if (handoffProbeMetrics.redisStateEventCommit.sampleCount !== handoffProbeCount ||
+      handoffProbeMetrics.asynchronousAuditStreamAppend.sampleCount !== handoffProbeCount) {
+    throw new Error(`The API did not report all handoff-measurement samples: ${JSON.stringify(handoffProbeMetrics)}`)
+  }
+  let drainedHandoffProbeEvents = 0
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const processed = await worker.processOnce()
+    drainedHandoffProbeEvents += processed
+    if (processed === 0) break
+  }
+  const durableHandoffProbe = await testPool.query(
+    `SELECT
+       (SELECT count(*)::int FROM session_events WHERE session_id = $1) AS turn_events,
+       (SELECT count(*)::int FROM session_turn_audits
+        WHERE session_id = $1 AND event_type = 'patient_turn_provider_usage_missing') AS audit_events`,
+    [handoffProbeCreated.sessionId]
+  )
+  if (durableHandoffProbe.rows[0]?.turn_events !== handoffProbeCount ||
+      durableHandoffProbe.rows[0]?.audit_events !== handoffProbeCount) {
+    throw new Error(`The handoff workload did not persist every turn and async audit event: ${JSON.stringify({
+      turnEvents: durableHandoffProbe.rows[0]?.turn_events,
+      auditEvents: durableHandoffProbe.rows[0]?.audit_events,
+      drainedEvents: drainedHandoffProbeEvents,
+      metrics: handoffProbeMetrics
+    })}`)
+  }
+
   process.stdout.write(JSON.stringify({
     isolatedRedisDatabase,
     redisAppendFsync: 'everysec',
@@ -1837,14 +2231,18 @@ try {
     tokenBuckets: `provider reservations consumed included tokens first then add-on tokens, reconciling ${actualUsedTokens} actual tokens across both balances; the learner-scoped API returned both buckets`,
     organizationAllocations: 'active corporate settings issued a group grant; increases and unused-token reductions reconciled append-only, over-consumption reductions rolled back, and account refresh issued one idempotent next-period grant with 45-day carryover',
     addonSpendNotice: 'actual scenario-setup and patient-turn debit exposed the one-time notice; learner acknowledgment persisted and remained dismissed after owner-scoped encounter restore',
-    turnFailureAudit: 'identifier-only failure metadata persisted through Redis and the PostgreSQL worker',
+    turnFailureAudit: 'patient-turn missing-provider-usage audit persisted with identifier-only metadata through Redis and the PostgreSQL worker',
+    scenarioGenerationAudit: 'scenario-generation provider failures and missing usage use identifier-only audit metadata; missing-usage metadata persisted through Redis and the PostgreSQL worker',
     assessmentOutcome: 'confirmed phase, unscored submission, and terminal events persisted in order',
     archiveJob: 'one pending archive job was committed with the terminal outcome and remained unique on event replay',
     sessionArchive: 'real Express consent and learner-upload routes plus stored synthetic patient audio produced a two-sided ZIP with verified transcript, manifest, exact recording bytes, 72-hour expiry metadata, and download byte counts',
     archiveMaintenance: 'after simulated terminal-time +72-hour expiry, new download was denied and recorded; the background archive worker pruned the expired ZIP and both synthetic audio segments while retaining the durable session record',
-    terminalRedisExpiry: `terminal commit and PostgreSQL recovery both set session, patient, and retry keys to ${expectedRedisExpiry} (terminal event +20 minutes)`,
+    terminalRedisExpiry: `terminal commit and PostgreSQL recovery both set session, patient, and retry keys to ${expectedRedisExpiryMs} (terminal event +20 minutes)`,
+    terminalExpiryOutbox: 'terminal outcomes insert the exact +20-minute deadline transactionally; Redis reconciliation is applied before event acknowledgement and replayed successfully from PostgreSQL with the stream event absent',
     browserCancellation: 'authenticated browser-created session saved an assessment draft, cancellation persisted through Express, Redis, and PostgreSQL and removed the draft in the terminal transaction; repeat returned cancelled without duplicating terminal event or archive job',
     scenarioProviderFailover: 'a disposable Anthropic-generated session persisted a nullable OpenAI conversation reference, passed PostgreSQL identity verification, pinned its first patient turn to Anthropic, and recorded both usage events with explicit provider labels',
+    sessionWorkloadMetrics: handoffProbeMetrics,
+    sessionWorkloadPersistence: `all ${handoffProbeCount} authenticated synthetic turns and identifier-only usage-missing audit events were persisted through the isolated PostgreSQL/Redis worker (${drainedHandoffProbeEvents} total events drained)`,
     assessmentDraft: 'partial assessment fields survive owner-scoped restore; monotonically increasing revisions reject late stale saves',
     realtimeAudioUsage: 'migration 023 applied to the disposable database; provider-event duration stored once despite duplicate delivery and observer interruption persisted without storing transcript text',
     missingStateRecovery: 'rebuilt accepted patient fact, disclosure, assessment, and terminal event from PostgreSQL while preserving the immutable seeded profile',
@@ -1868,6 +2266,11 @@ try {
   if (apiServer) {
     await new Promise((resolve, reject) => apiServer.close((error) => error ? reject(error) : resolve()))
   }
+  if (apiReplicaServer) {
+    await new Promise((resolve, reject) => apiReplicaServer.close((error) => error ? reject(error) : resolve()))
+  }
+  if (apiReplicaRedis?.isOpen) await apiReplicaRedis.quit()
+  await apiReplicaPool?.end()
   const sessionIdsToClean = [sessionId, browserSessionId].filter((id) => typeof id === 'string')
   if (sessionIdsToClean.length) {
     const streamRows = await redis.sendCommand(['XRANGE', streamKey, '-', '+'])

@@ -10,6 +10,7 @@
         "oskar1504.docker-compose-mermaid",
         "theapiguy.mermaid-export-py",
         "min87.ai-flow-chart",
-        "d8aware.vscode-mermaid-extension"
+        "d8aware.vscode-mermaid-extension",
+        "sneaxiii.aeris-dx"
     ]
 }

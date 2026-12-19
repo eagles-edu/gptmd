@@ -19,6 +19,13 @@ local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
 local deleted = redis.call('XDEL', KEYS[1], ARGV[2])
 return {acknowledged, deleted}
 `
+const APPLY_TERMINAL_EXPIRY_SCRIPT = `
+local expiresAt = tonumber(ARGV[1])
+for _, key in ipairs(KEYS) do
+  redis.call('PEXPIREAT', key, expiresAt)
+end
+return #KEYS
+`
 
 type StreamEntry = { id: string; fields: Record<string, string> }
 
@@ -88,6 +95,7 @@ export function createSessionEventWorker(
         const auditEvent = SessionAuditEventSchema.safeParse(rawEvent)
         const providerUsageEvent = auditEvent.success ? null : SessionProviderUsageEventSchema.safeParse(rawEvent)
         let occurredAt: string
+        let terminalSessionId: string | null = null
         if (auditEvent.success) {
           occurredAt = auditEvent.data.occurredAt
           await persistAuditEvent(pool, auditEvent.data)
@@ -98,6 +106,10 @@ export function createSessionEventWorker(
           const historyEvent = SessionHistoryEventSchema.parse(rawEvent)
           occurredAt = historyEvent.occurredAt
           await persistEvent(pool, historyEvent)
+          if (historyEvent.eventType === 'terminal') terminalSessionId = historyEvent.sessionId
+        }
+        if (terminalSessionId) {
+          await reconcilePendingTerminalExpiries(pool, redis, terminalSessionId)
         }
         const persistenceLagMs = Math.max(0, Date.now() - Date.parse(occurredAt))
         maxPersistenceLagMsSinceMetrics = Math.max(maxPersistenceLagMsSinceMetrics ?? 0, persistenceLagMs)
@@ -109,6 +121,9 @@ export function createSessionEventWorker(
         ])
         completed += 1
       }
+      // PostgreSQL is the durable retry source if a terminal stream entry was
+      // lost after its outcome committed, or Redis was unavailable at replay.
+      await reconcilePendingTerminalExpiries(pool, redis)
       if (options.onMetrics && Date.now() - lastMetricsAt >= metricsIntervalMs) {
         await reportWorkerMetrics(redis, options, {
           processedEvents: processedEventsSinceMetrics,
@@ -133,6 +148,59 @@ export function createSessionEventWorker(
       }
     }
   }
+}
+
+async function reconcilePendingTerminalExpiries(
+  pool: Pool,
+  redis: RedisJsonClient,
+  sessionId?: string
+): Promise<number> {
+  const parameters: unknown[] = []
+  const sessionFilter = sessionId ? 'AND o.session_id = $1' : ''
+  if (sessionId) parameters.push(sessionId)
+  const pending = await pool.query<{
+    session_id: string
+    terminal_event_id: string
+    patient_profile_id: string | null
+    expires_at: Date
+  }>(
+    `SELECT o.session_id, o.terminal_event_id, s.patient_profile_id, x.expires_at
+     FROM session_expiry_outbox x
+     JOIN session_outcomes o
+       ON o.session_id = x.session_id AND o.terminal_event_id = x.terminal_event_id
+     JOIN app_sessions s ON s.session_id = o.session_id
+     WHERE x.applied_at IS NULL ${sessionFilter}
+     ORDER BY x.created_at, x.session_id
+     LIMIT ${BATCH_SIZE}`,
+    parameters
+  )
+  let applied = 0
+  for (const row of pending.rows) {
+    if (!row.patient_profile_id) {
+      throw new Error('Terminal expiry outbox row has no patient profile binding')
+    }
+    if (!(row.expires_at instanceof Date) || !Number.isFinite(row.expires_at.getTime())) {
+      throw new Error('Terminal expiry outbox row has an invalid expiry')
+    }
+    const expiryEpochMs = row.expires_at.getTime()
+    const result = await redis.sendCommand([
+      'EVAL', APPLY_TERMINAL_EXPIRY_SCRIPT, '3',
+      `gptmd:session:${row.session_id}`,
+      `gptmd:patient:${row.patient_profile_id}`,
+      `gptmd:retries:${row.session_id}`,
+      String(expiryEpochMs)
+    ])
+    if (result !== 3) {
+      throw new Error('Redis did not confirm all terminal expiry keys')
+    }
+    await pool.query(
+      `UPDATE session_expiry_outbox SET applied_at = now()
+       WHERE session_id = $1 AND terminal_event_id = $2 AND applied_at IS NULL`,
+      [row.session_id, row.terminal_event_id]
+    )
+    applied += 1
+  }
+  return applied
 }
 
 async function reportWorkerMetrics(
@@ -220,6 +288,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 async function persistAuditEvent(pool: Pool, event: SessionAuditEvent): Promise<void> {
+  if (event.eventType === 'scenario_generation_failure' ||
+      event.eventType === 'scenario_generation_provider_usage_missing') {
+    return persistScenarioGenerationAudit(pool, event)
+  }
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
@@ -250,6 +322,64 @@ async function persistAuditEvent(pool: Pool, event: SessionAuditEvent): Promise<
        VALUES ($1, $2, $3, $4, $5, $6)`,
       [event.eventId, event.sessionId, event.payload.turnIdHash, event.eventType,
         event.payload.attemptCount, event.occurredAt]
+    )
+    await client.query('COMMIT')
+  } catch (error) {
+    await rollback(client)
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
+async function persistScenarioGenerationAudit(
+  pool: Pool,
+  event: Extract<SessionAuditEvent, {
+    eventType: 'scenario_generation_failure' | 'scenario_generation_provider_usage_missing'
+  }>
+): Promise<void> {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const responseIdHash = event.eventType === 'scenario_generation_provider_usage_missing'
+      ? event.payload.responseIdHash
+      : null
+    const failureStage = event.eventType === 'scenario_generation_failure'
+      ? event.payload.failureStage
+      : null
+    const existing = await client.query<{
+      session_id: string
+      generation_id_hash: string
+      response_id_hash: string | null
+      event_type: string
+      failure_stage: string | null
+      attempt_count: number
+      occurred_at: Date
+    }>(
+      `SELECT session_id, generation_id_hash, response_id_hash, event_type,
+              failure_stage, attempt_count, occurred_at
+       FROM session_scenario_generation_audits WHERE audit_id = $1`,
+      [event.eventId]
+    )
+    const row = existing.rows[0]
+    if (row) {
+      const matches = row.session_id === event.sessionId &&
+        row.generation_id_hash === event.payload.generationIdHash &&
+        row.response_id_hash === responseIdHash && row.event_type === event.eventType &&
+        row.failure_stage === failureStage && row.attempt_count === event.payload.attemptCount &&
+        row.occurred_at.getTime() === Date.parse(event.occurredAt)
+      if (!matches) throw new Error('A scenario-generation audit ID was reused with different content')
+      await client.query('COMMIT')
+      return
+    }
+
+    await client.query(
+      `INSERT INTO session_scenario_generation_audits (
+         audit_id, session_id, generation_id_hash, response_id_hash, event_type,
+         failure_stage, attempt_count, occurred_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [event.eventId, event.sessionId, event.payload.generationIdHash, responseIdHash,
+        event.eventType, failureStage, event.payload.attemptCount, event.occurredAt]
     )
     await client.query('COMMIT')
   } catch (error) {
@@ -364,6 +494,7 @@ async function persistEvent(pool: Pool, event: SessionHistoryEvent): Promise<voi
       if (event.eventType === 'terminal') {
         if (event.payload.outcome === 'cancelled') await deleteAssessmentDraft(client, event.sessionId)
         await ensureArchiveJob(client, event)
+        await ensureTerminalExpiryOutbox(client, event)
       }
       if (event.eventType === 'accepted_turn') {
         const usageRows = await client.query<{
@@ -487,8 +618,30 @@ async function persistTerminalOutcome(
      ) VALUES ($1, $2, $3, $4, NULL, $5, $6)`,
     [event.sessionId, terminal.eventId, terminal.outcome, terminal.finalTurnSequence, terminal.reason, terminal.occurredAt]
   )
+  await ensureTerminalExpiryOutbox(client, event)
   if (terminal.outcome === 'cancelled') await deleteAssessmentDraft(client, event.sessionId)
   await ensureArchiveJob(client, event)
+}
+
+async function ensureTerminalExpiryOutbox(
+  client: PoolClient,
+  event: Extract<SessionHistoryEvent, { eventType: 'terminal' }>
+): Promise<void> {
+  const expectedExpiry = Date.parse(event.payload.occurredAt) + 20 * 60 * 1000
+  await client.query(
+    `INSERT INTO session_expiry_outbox (session_id, terminal_event_id, expires_at)
+     VALUES ($1, $2, $3::timestamptz + interval '20 minutes')
+     ON CONFLICT (session_id, terminal_event_id) DO NOTHING`,
+    [event.sessionId, event.payload.eventId, event.payload.occurredAt]
+  )
+  const stored = await client.query<{ expires_at: Date }>(
+    `SELECT expires_at FROM session_expiry_outbox
+     WHERE session_id = $1 AND terminal_event_id = $2`,
+    [event.sessionId, event.payload.eventId]
+  )
+  if (stored.rows[0]?.expires_at.getTime() !== expectedExpiry) {
+    throw new Error('Terminal expiry outbox deadline does not match the terminal event')
+  }
 }
 
 async function deleteAssessmentDraft(client: PoolClient, sessionId: string): Promise<void> {

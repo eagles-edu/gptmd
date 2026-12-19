@@ -52,6 +52,8 @@ Draft settings remain inert. Migration 026 has not been applied live, no
 educator values have been approved for live use, and the route does not replace
 educator review or clinical approval.
 
+The [educator decision-pack index](../docs/educator-decision-pack-index.md) maps all source records to candidate review families. It is an organizational aid and does not authorize learner-facing orders, tests, exams, results, or scoring.
+
 ## Import audit
 
 The current cleaned runtime source has 138 records (130 disorders plus 8

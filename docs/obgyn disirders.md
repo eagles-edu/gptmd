@@ -1,3 +1,4 @@
+Abnormal Pap smear
 Abnormal uterine bleeding
 Adenomyosis
 Adnexal tumors and masses
@@ -13,12 +14,16 @@ Cancer
 Cancer during pregnancy
 Cervical cancer
 Cervical dysplasia
+Cervical polyps
+Cervicitis
 Cholestasis of pregnancy
 Chronic pelvic pain
+Chronic urinary tract infections
 Congenital cystic adenomatoid malformation (CCAM)
 Congenital diaphragmatic hernia (CDH)
 Congenital high airway obstruction syndrome (CHAOS)
 Conjoined twins
+Dermoid cyst
 Diaphragmatic hernia
 Double uterus
 Ectopic pregnancy
@@ -32,17 +37,19 @@ Female sexual dysfunction
 Fetal anemia
 Fetal heart disease
 Fetal macrosomia
+Fitz-Hugh–Curtis syndrome
 Germ cell tumors
 Gestational diabetes
 Granulosa cell tumor
+HPV infection
 Heart disease in pregnancy
 Heavy menstrual bleeding
 High blood pressure (hypertension)
 Hirsutism
-HPV infection
 Imperforate hymen
 Incompetent cervix
 Infertility
+Interstitial cystitis
 Lichen planus
 Lichen sclerosus
 Lower genital tract dysplasia
@@ -57,21 +64,24 @@ Ovarian cysts
 Ovarian remnant syndrome
 Overactive bladder
 Pediatric neck masses
+Pelvic floor disorders
+Pelvic inflammatory disease
 Pelvic organ prolapse
 Perimenopause
 Peripartum cardiomyopathy
 Peritoneal cancer
 Placenta accreta
 Placenta previa
-Polyendocrine metabolic ovarian syndrome (PMOS)
-Posterior vaginal prolapse (rectocele)
+Polycystic ovary syndrome (PCOS)
 Post-hysterectomy prolapse
+Posterior vaginal prolapse (rectocele)
 Postmenopausal bleeding
 Postpartum preeclampsia
 Preeclampsia
 Pregestational diabetes
 Pregnancy after transplant
 Premature birth
+Premenstrual syndrome (PMS)
 Preterm labor
 Primary ovarian insufficiency
 Pulmonary sequestration
@@ -88,13 +98,17 @@ Stress incontinence
 Thoracic endometriosis
 Thrombophilia
 Transvaginal mesh complications
+Trichomoniasis
 Twin anemia-polycythemia sequence (TAPS)
 Twin reversed arterial perfusion (TRAP) sequence
 Twin-to-twin transfusion syndrome (TTTS)
 Urethral diverticulum
 Urge incontinence
 Urinary incontinence
+Urinary retention
+Urinary tract infections
 Uterine anomalies
+Uterine fibroids
 Uterine isthmocele
 Uterine polyps
 Uterine prolapse
@@ -103,8 +117,11 @@ Vaginal agenesis
 Vaginal atrophy
 Vaginal bleeding
 Vaginal cancer
+Vaginal cysts
 Vaginal fistula
+Vaginal prolapse
 Vaginal septum
+Vaginismus
 Vaginitis
 Vesicovaginal fistula
 Vulvar cancer

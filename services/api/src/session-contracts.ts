@@ -484,15 +484,16 @@ export const SessionHistoryEventSchema = z.discriminatedUnion('eventType', [
 
 export type SessionHistoryEvent = z.infer<typeof SessionHistoryEventSchema>
 
-/** Minimal, non-clinical audit record for bounded patient-turn failure paths. */
-export const SessionAuditEventSchema = z.object({
+/** Minimal, non-clinical audit record for bounded patient-turn processing outcomes. */
+export const PatientTurnAuditEventSchema = z.object({
   eventId: z.uuid(),
   sessionId: ApplicationSessionIdSchema,
   eventType: z.enum([
     'patient_turn_model_failure',
     'patient_turn_validation_failure',
     'patient_turn_recovered_after_validation_retry',
-    'patient_turn_lock_release_failure'
+    'patient_turn_lock_release_failure',
+    'patient_turn_provider_usage_missing'
   ]),
   occurredAt: UtcTimestampSchema,
   payload: z.object({
@@ -500,6 +501,40 @@ export const SessionAuditEventSchema = z.object({
     attemptCount: z.number().int().positive().max(2)
   }).strict()
 }).strict()
+
+const ScenarioGenerationAuditBase = z.object({
+  eventId: z.uuid(),
+  sessionId: ApplicationSessionIdSchema,
+  occurredAt: UtcTimestampSchema
+}).strict()
+
+/** Identifier-only audit for scenario-generation failures and incomplete provider usage. */
+export const ScenarioGenerationAuditEventSchema = z.discriminatedUnion('eventType', [
+  ScenarioGenerationAuditBase.extend({
+    eventType: z.literal('scenario_generation_failure'),
+    payload: z.object({
+      generationIdHash: z.string().regex(/^[a-f0-9]{64}$/),
+      failureStage: z.enum([
+        'conversation_create', 'input_token_count', 'token_reservation', 'response_stream',
+        'scenario_validation', 'setup_validation'
+      ]),
+      attemptCount: z.number().int().positive().max(2)
+    }).strict()
+  }).strict(),
+  ScenarioGenerationAuditBase.extend({
+    eventType: z.literal('scenario_generation_provider_usage_missing'),
+    payload: z.object({
+      generationIdHash: z.string().regex(/^[a-f0-9]{64}$/),
+      responseIdHash: z.string().regex(/^[a-f0-9]{64}$/),
+      attemptCount: z.number().int().positive().max(2)
+    }).strict()
+  }).strict()
+])
+
+export const SessionAuditEventSchema = z.union([
+  PatientTurnAuditEventSchema,
+  ScenarioGenerationAuditEventSchema
+])
 
 export type SessionAuditEvent = z.infer<typeof SessionAuditEventSchema>
 

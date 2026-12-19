@@ -43,7 +43,7 @@ Read these repository files before external research:
    - Record its publication/version date and compare it with current official guidance before using it.
 
 7. `docs/obgyn disirders.md` and relevant existing GPTMD educator/catalog documentation
-   - Treat legacy lists as crosswalk inputs; report duplicates, missing items, and naming conflicts.
+   - Treat previously supplied lists as crosswalk inputs; report duplicates, missing items, and naming conflicts. Keep the reconciled disorder list aligned to canonical cleaned-catalog labels and preserve historical discrepancies in the audit.
 
 First verify the actual record counts and schema from the files. Report counts and discrepancies rather than assuming counts from documentation. Produce a complete crosswalk so no condition, routine-care service, office-visit context, or diagnostic example is silently omitted.
 
@@ -55,7 +55,8 @@ The cleaned input contains 138 records: 130 disorder records and 8 routine-care 
 
 - Independent counts: cleaned catalog 138 records (130 disorders, 8 routine-care services); modeled catalog 138 records with the same labels; older `obgyn-disorders.reference.json` has the same 130 disorder labels, while the cleaned catalog adds the 8 routine-care services.
 - The family map contains each of the 130 cleaned disorder labels exactly once across 12 packs, with no extra or duplicate labels. Its 8 numbered service packs match the 8 routine-care records exactly.
-- The legacy `docs/obgyn disirders.md` has 113 labels, no duplicates, and maps to 113 cleaned disorder records. The other 17 cleaned disorder records absent from that legacy list are: Uterine fibroids; Pelvic inflammatory disease; Urinary tract infections; Cervicitis; Abnormal Pap smear; Cervical polyps; Chronic urinary tract infections; Interstitial cystitis; Urinary retention; Pelvic floor disorders; Vaginal prolapse; Dermoid cyst; Fitz-Hugh–Curtis syndrome; Vaginismus; Vaginal cysts; Premenstrual syndrome (PMS); and Trichomoniasis. The legacy label “Polyendocrine metabolic ovarian syndrome (PMOS)” maps through the input alias to “Polycystic ovary syndrome (PCOS)”; it is not a separate record.
+- Before reconciliation, the legacy `docs/obgyn disirders.md` contained 113 labels: 112 canonical labels plus the input alias “Polyendocrine metabolic ovarian syndrome (PMOS)” for “Polycystic ovary syndrome (PCOS).” It omitted 17 cleaned disorder records: Uterine fibroids; Pelvic inflammatory disease; Urinary tract infections; Cervicitis; Abnormal Pap smear; Cervical polyps; Chronic urinary tract infections; Interstitial cystitis; Urinary retention; Pelvic floor disorders; Vaginal prolapse; Dermoid cyst; Fitz-Hugh–Curtis syndrome; Vaginismus; Vaginal cysts; Premenstrual syndrome (PMS); and Trichomoniasis.
+- Reconciled `docs/obgyn disirders.md` to the 130 canonical disorder labels from the cleaned catalog, including those 17 records and using the canonical PCOS label. It excludes the eight routine-care service records, which remain separate packs. The historical 113-label discrepancy and alias are preserved here for auditability.
 - No clinical indication, office-visit order, exam, result, or score is inferred from this editorial crosswalk. The raw modeled probability fields remain sampling metadata only.
 
 The selected family has a separate [contraception educator decision pack](educator-decision-pack-contraception.md). It presents source-traceable candidate decisions and leaves the scenario variant, patient facts, allowed actions, seeded results, exam rules, and rubric approval unfilled.

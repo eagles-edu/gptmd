@@ -2,6 +2,8 @@
 
 **Status:** Decision draft only. No exam, order, result-release rule, or scoring rubric is approved by this document. The learner workflows remain unavailable until the scenario-specific decisions below are supplied and reviewed.
 
+Use the [educator decision-pack index](educator-decision-pack-index.md) to route all 130 disorder and 8 routine-care source records to candidate review families. Those groupings are organizational only; each selected case still needs its own completed approval record.
+
 ## Current implementation boundary
 
 - Patient scenarios already carry private `physicalExamFindings`, `supportedExamFindings`, and `supportedTestResults`. The latter two use free-text values; they are scenario data, not an executable order or exam catalog.

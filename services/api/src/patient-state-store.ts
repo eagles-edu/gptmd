@@ -163,15 +163,17 @@ return {'accepted'}
 `
 
 const COMMIT_TURN_SCRIPT = `
-local prior = redis.call('HGET', KEYS[3], ARGV[7])
+local prior = redis.call('HGET', KEYS[3], ARGV[8])
 if prior then return {'duplicate', prior} end
 local sessionJson = redis.call('JSON.GET', KEYS[1])
-local patientJson = redis.call('JSON.GET', KEYS[2])
-if not sessionJson or not patientJson then return {'missing_state'} end
+local patientSessionJson = redis.call('JSON.GET', KEYS[2], '$.sessionId')
+local patientProfileJson = redis.call('JSON.GET', KEYS[2], '$.patientProfileId')
+if not sessionJson or not patientSessionJson or not patientProfileJson then return {'missing_state'} end
 local session = cjson.decode(sessionJson)
-local patient = cjson.decode(patientJson)
-if session.sessionId ~= ARGV[2] or patient.sessionId ~= ARGV[2] or
-   session.patientProfileId ~= ARGV[3] or patient.patientProfileId ~= ARGV[3] then
+local patientSessionId = cjson.decode(patientSessionJson)[1]
+local patientProfileId = cjson.decode(patientProfileJson)[1]
+if session.sessionId ~= ARGV[2] or patientSessionId ~= ARGV[2] or
+   session.patientProfileId ~= ARGV[3] or patientProfileId ~= ARGV[3] then
   return {'missing_state'}
 end
 if not session.state or tonumber(session.state.currentTurnSequence) ~= tonumber(ARGV[1]) then
@@ -188,13 +190,14 @@ local event = cjson.decode(events[1])
 if event.payload.phase ~= session.state.phase then
   return {'not_ready'}
 end
+redis.call('JSON.ARRAPPEND', KEYS[2], '$.acceptedTurns', ARGV[7])
 redis.call('JSON.SET', KEYS[1], '$', ARGV[5])
-redis.call('JSON.SET', KEYS[2], '$', ARGV[6])
-redis.call('HSET', KEYS[3], ARGV[7], ARGV[8])
+redis.call('JSON.SET', KEYS[2], '$.state', ARGV[6])
+redis.call('HSET', KEYS[3], ARGV[8], ARGV[9])
 for _, streamEvent in ipairs(events) do
   redis.call('XADD', KEYS[4], '*', 'event', streamEvent)
 end
-return {'accepted', ARGV[8]}
+return {'accepted', ARGV[9]}
 `
 
 const RELEASE_TURN_LOCK_SCRIPT = `
@@ -227,9 +230,9 @@ redis.call('JSON.SET', KEYS[1], '$', ARGV[4])
 redis.call('JSON.SET', KEYS[2], '$', ARGV[5])
 redis.call('HSET', KEYS[3], ARGV[6], ARGV[7])
 redis.call('XADD', KEYS[4], '*', 'event', ARGV[8])
-redis.call('EXPIREAT', KEYS[1], ARGV[9])
-redis.call('EXPIREAT', KEYS[2], ARGV[9])
-redis.call('EXPIREAT', KEYS[3], ARGV[9])
+redis.call('PEXPIREAT', KEYS[1], ARGV[9])
+redis.call('PEXPIREAT', KEYS[2], ARGV[9])
+redis.call('PEXPIREAT', KEYS[3], ARGV[9])
 return {'accepted'}
 `
 
@@ -296,9 +299,9 @@ for _, turn in ipairs(turns) do
 end
 if terminalId then redis.call('HSET', KEYS[3], 'e:' .. terminalId, terminalId) end
 if tonumber(ARGV[6]) > 0 then
-  redis.call('EXPIREAT', KEYS[1], ARGV[6])
-  redis.call('EXPIREAT', KEYS[2], ARGV[6])
-  redis.call('EXPIREAT', KEYS[3], ARGV[6])
+  redis.call('PEXPIREAT', KEYS[1], ARGV[6])
+  redis.call('PEXPIREAT', KEYS[2], ARGV[6])
+  redis.call('PEXPIREAT', KEYS[3], ARGV[6])
 end
 return 'restored'
 `
@@ -441,9 +444,6 @@ export function createRedisPatientStateStore(client: RedisJsonClient): PatientSt
         ...current.state, status: 'active', phase: turn.phase, updatedAt: turn.acceptedAt,
         currentTurnSequence: turn.sequence
       })
-      const next: LivePatientState = {
-        ...current, state: nextState, acceptedTurns: [...current.acceptedTurns, turn]
-      }
       const binding: SessionBinding = {
         sessionId: current.sessionId, patientProfileId: current.patientProfileId,
         status: 'active', state: nextState
@@ -489,7 +489,7 @@ export function createRedisPatientStateStore(client: RedisJsonClient): PatientSt
         retryKey(turn.sessionId), streamKey,
         String(current.state.currentTurnSequence), turn.sessionId, current.patientProfileId,
         JSON.stringify([event, ...disclosureEvents].map((streamEvent) => JSON.stringify(streamEvent))),
-        JSON.stringify(binding), JSON.stringify(next), `t:${turn.turnId}`,
+        JSON.stringify(binding), JSON.stringify(nextState), JSON.stringify(turn), `t:${turn.turnId}`,
         JSON.stringify(reply)
       ])))
       if (result[0] === 'accepted' || result[0] === 'duplicate') {
@@ -578,7 +578,7 @@ export function createRedisPatientStateStore(client: RedisJsonClient): PatientSt
         eventOrdinal: 0,
         eventType: 'terminal', occurredAt: event.occurredAt, payload: event
       }
-      const expiresAt = Math.floor(Date.parse(event.occurredAt) / 1000) + 20 * 60
+      const expiresAt = Date.parse(event.occurredAt) + 20 * 60 * 1000
       const result = asStringArray(await measureSessionCommit('terminal', recordTiming, () => client.sendCommand([
         'EVAL', COMMIT_TERMINAL_SCRIPT, '4', sessionKey(event.sessionId), patientKey(current.patientProfileId),
         retryKey(event.sessionId), streamKey,
@@ -599,9 +599,9 @@ export function createRedisPatientStateStore(client: RedisJsonClient): PatientSt
         status: state.state.status, state: state.state
       }
       const expiresAt = state.terminalEvent
-        ? Math.floor(Date.parse(state.terminalEvent.occurredAt) / 1000) + 20 * 60
+        ? Date.parse(state.terminalEvent.occurredAt) + 20 * 60 * 1000
         : 0
-      if (expiresAt > 0 && expiresAt <= Math.floor(Date.now() / 1000)) return 'expired'
+      if (expiresAt > 0 && expiresAt <= Date.now()) return 'expired'
       const terminal = state.terminalEvent ?? { eventId: null }
       const result = await client.sendCommand([
         'EVAL', RESTORE_SCRIPT, '3', sessionKey(state.sessionId), patientKey(state.patientProfileId),

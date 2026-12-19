@@ -7,6 +7,7 @@ import {
   SessionVersionPinsSchema,
   SessionTurnSchema,
   SessionAuditEventSchema,
+  PatientTurnAuditEventSchema,
   AssessmentSubmissionSchema,
   AssessmentDraftFieldsSchema,
   AssessmentFieldsSchema,
@@ -17,6 +18,7 @@ import {
   type AssessmentDraftFields,
   type AssessmentSubmission,
   type ProviderUsageSample,
+  type SessionAuditEvent,
   type SessionTurn,
   type LearnerHistoryFact,
   type TerminalEvent,
@@ -33,7 +35,9 @@ import {
   parsePatientScenarioProfileForPrompt,
   isPatientScenarioConsistent,
   type GeneratedPatientScenario,
-  type PatientScenarioVersionPins
+  type PatientScenarioVersionPins,
+  PatientScenarioProviderError,
+  PatientScenarioValidationError
 } from './patient-profile.ts'
 import {
   derivePatientSetup,
@@ -379,13 +383,14 @@ function hashSessionIdForLog(sessionId: string): string {
 function queueTurnAudit(
   stateStore: PatientStateStore | null,
   eventType: 'patient_turn_model_failure' | 'patient_turn_validation_failure' |
-    'patient_turn_recovered_after_validation_retry' | 'patient_turn_lock_release_failure',
+    'patient_turn_recovered_after_validation_retry' | 'patient_turn_lock_release_failure' |
+    'patient_turn_provider_usage_missing',
   sessionId: string,
   turnId: string,
   attemptCount = 1,
   recordHandoffTiming?: SessionCommitTimingRecorder
 ): void {
-  const event = SessionAuditEventSchema.parse({
+  const event = PatientTurnAuditEventSchema.parse({
     eventId: randomUUID(), sessionId, eventType, occurredAt: new Date().toISOString(),
     payload: { turnIdHash: createHash('sha256').update(turnId).digest('hex'), attemptCount }
   })
@@ -415,6 +420,51 @@ function queueTurnAudit(
     } catch {
       reportHandoffTiming()
       console.warn(JSON.stringify({ event: 'session_turn_audit_enqueue_failed', sessionIdHash: hashSessionIdForLog(sessionId), turnIdHash, eventType }))
+    }
+  })
+}
+
+function queueScenarioGenerationAudit(
+  stateStore: PatientStateStore | null,
+  event: SessionAuditEvent,
+  recordHandoffTiming?: SessionCommitTimingRecorder
+): void {
+  const generationIdHash = 'generationIdHash' in event.payload
+    ? event.payload.generationIdHash
+    : createHash('sha256').update(event.sessionId).digest('hex')
+  const enqueueStartedAt = performance.now()
+  const reportHandoffTiming = () => {
+    try {
+      recordHandoffTiming?.('audit_event_enqueue', Math.max(0, performance.now() - enqueueStartedAt))
+    } catch {
+      // Timing observers must not affect setup or audit enqueue.
+    }
+  }
+  setImmediate(() => {
+    if (!stateStore?.appendAuditEvent) {
+      reportHandoffTiming()
+      console.warn(JSON.stringify({
+        event: 'scenario_generation_audit_enqueue_unavailable', generationIdHash
+      }))
+      return
+    }
+    try {
+      void stateStore.appendAuditEvent(event).then(
+        () => reportHandoffTiming(),
+        () => {
+          reportHandoffTiming()
+          console.warn(JSON.stringify({
+            event: 'scenario_generation_audit_enqueue_failed', generationIdHash,
+            eventType: event.eventType
+          }))
+        }
+      )
+    } catch {
+      reportHandoffTiming()
+      console.warn(JSON.stringify({
+        event: 'scenario_generation_audit_enqueue_failed', generationIdHash,
+        eventType: event.eventType
+      }))
     }
   })
 }
@@ -986,7 +1036,39 @@ export function createPostgresSessionStore(
           })
           queuedProviderResponseIds.add(responseKey)
         }
-        const generated = await generateScenario(versions, session.created_at, scenarioSeed, recordProviderUsage)
+        let generated: GeneratedPatientScenario
+        try {
+          generated = await generateScenario(versions, session.created_at, scenarioSeed, recordProviderUsage)
+        } catch (error) {
+          const failureStage = error instanceof PatientScenarioProviderError
+            ? error.providerFailure?.stage ?? 'setup_validation'
+            : error instanceof PatientScenarioValidationError
+              ? 'scenario_validation'
+              : 'setup_validation'
+          const attemptCount = error instanceof PatientScenarioProviderError ||
+            error instanceof PatientScenarioValidationError ? error.attemptCount : 1
+          queueScenarioGenerationAudit(patientStateStore, SessionAuditEventSchema.parse({
+            eventId: randomUUID(), sessionId, eventType: 'scenario_generation_failure',
+            occurredAt: new Date().toISOString(),
+            payload: {
+              generationIdHash: createHash('sha256').update(`${sessionId}\0scenario_generation`).digest('hex'),
+              failureStage, attemptCount
+            }
+          }), options.recordHandoffTiming)
+          throw error
+        }
+        if (!generated.usage) {
+          queueScenarioGenerationAudit(patientStateStore, SessionAuditEventSchema.parse({
+            eventId: randomUUID(), sessionId, eventType: 'scenario_generation_provider_usage_missing',
+            occurredAt: new Date().toISOString(),
+            payload: {
+              generationIdHash: createHash('sha256').update(`${sessionId}\0scenario_generation`).digest('hex'),
+              responseIdHash: createHash('sha256')
+                .update(`${generated.provider}\0${generated.responseId}`).digest('hex'),
+              attemptCount: 1
+            }
+          }), options.recordHandoffTiming)
+        }
         if (generated.addonTokensUsed) {
           await client.query(
             `UPDATE app_sessions SET addon_tokens_used = true
@@ -1187,6 +1269,12 @@ export function createPostgresSessionStore(
           }
           turnProvider = generated.provider ?? generated.providerUsage?.provider ?? turnProvider
           if (generated.providerUsage) providerUsage.push(generated.providerUsage)
+          else {
+            queueTurnAudit(
+              patientStateStore, 'patient_turn_provider_usage_missing', sessionId, turnId,
+              attempt + 1, options.recordHandoffTiming
+            )
+          }
           try {
             acceptedContent = validatePatientTurnOutput(
               generated.output, context, turnId, sequence, acceptedAt

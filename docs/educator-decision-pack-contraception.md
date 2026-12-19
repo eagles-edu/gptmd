@@ -9,7 +9,16 @@
 
 ## 1. Scope decision still required
 
-The first illustrative pack is the **initiation or method-selection** family shell, not an educator-selected case. Keep the four source variants distinct. Before a case can be written, the educator must select one variant and define the patient’s age, pregnancy/postpartum stage, reproductive goals, method preference, relevant medical and medication history, and jurisdiction. Do not assume a patient wants pregnancy prevention, wants a method, prefers a highly effective method, or agrees to an intimate examination.
+The educator selected the **contraception counseling and management** family for one illustrative example. The **visit variant is still pending**; this draft does not select initiation or method-selection as the case. Keep the source variants distinct. Before a case can be written, the educator must select one variant and define the patient’s age, pregnancy/postpartum stage, reproductive goals, method preference, relevant medical and medication history, and jurisdiction. Do not assume a patient wants pregnancy prevention, wants a method, prefers a highly effective method, or agrees to an intimate examination.
+
+The catalog intake groups candidate work into four broad lanes. The decision card below makes the case-level choices explicit: select one primary lane and, where needed, name one method or subvariant. Emergency contraception is a distinct visit choice, not an implicit feature of routine method selection.
+
+| Broad review lane | Case-level choice required | Must stay separate in the pack |
+| --- | --- | --- |
+| Initiation or method selection | State whether the visit is general counseling or selection of one named method. | Do not assume pregnancy-prevention intent, a preferred method, or agreement to an exam. |
+| Continuation, refill, side effect, or bleeding management | Select one primary reason for the visit and identify whether continuation, refill, or problem management is in scope. | Do not add routine initiation tests or a method change unless the case decision includes them. |
+| Named-method visit | Name one method and the reason for the visit. Treat emergency contraception as its own case-level choice. | Do not silently combine placement/fitting procedures with counseling or continuation. |
+| Postpartum contraception | Define postpartum stage, breastfeeding status if relevant to the selected case, and the patient’s stated reproductive goal. | Do not merge routine antenatal, delivery, or postpartum complications into this service case. |
 
 ## 2. Source ledger
 
