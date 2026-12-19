@@ -24,12 +24,14 @@ export interface AuthenticatedIdentity {
   subjectId: string
   tenantId?: string
   email?: string
+  expiresAt?: number
 }
 
 declare module 'express-serve-static-core' {
   interface Request {
     principal?: AuthenticatedPrincipal
     identity?: AuthenticatedIdentity
+    authSession?: { token: string; session: import('./auth-sessions.ts').StoredAuthSession }
   }
 }
 
@@ -131,6 +133,7 @@ export async function verifyAccessToken(
   return {
     subjectId: claims.sub,
     ...(tenantId ? { tenantId } : {}),
-    ...(email ? { email } : {})
+    ...(email ? { email } : {}),
+    ...(typeof claims.exp === 'number' && Number.isFinite(claims.exp) ? { expiresAt: claims.exp } : {})
   }
 }

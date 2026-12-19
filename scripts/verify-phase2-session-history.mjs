@@ -1,18 +1,25 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer as createHttpsServer, request as httpsRequest } from 'node:https'
-import { createServer as createHttpServer } from 'node:http'
+import { createServer as createHttpServer, request as httpRequest } from 'node:http'
 import { readFile, readdir } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { spawn } from 'node:child_process'
 import { createServer as createNetServer } from 'node:net'
+import { fileURLToPath } from 'node:url'
 import { chromium } from '@playwright/test'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { parseEnv } from 'node:util'
 import { createApiApp } from '../services/api/src/app.ts'
 import { createRedisPatientStateStore } from '../services/api/src/patient-state-store.ts'
 import { createRedisRequestRateLimitStore, hashRateLimitKey } from '../services/api/src/request-rate-limit.ts'
+import { createRedisProviderCapacityAdmissionStore } from '../services/api/src/provider-capacity-store.ts'
+import {
+  DEFAULT_PROVIDER_CAPACITY_LEASE_MS,
+  DEFAULT_PROVIDER_CAPACITY_LIMITS
+} from '../services/api/src/provider-capacity.ts'
+import { createPostgresAuthSessionStore } from '../services/api/src/auth-sessions.ts'
 import { createPostgresSessionStore } from '../services/api/src/session-store.ts'
 import { createPostgresOrganizationAiTimeBudgetStore } from '../services/api/src/organization-ai-time-budget.ts'
 import { createPostgresProviderTokenReservationStore } from '../services/api/src/provider-token-reservations.ts'
@@ -20,19 +27,94 @@ import { createPostgresSessionArchiveStore, createSessionArchiveWorker } from '.
 import { createPostgresConsumerTokenCatalogStore } from '../services/api/src/consumer-token-catalog.ts'
 import { createPostgresTokenEntitlementStore } from '../services/api/src/token-entitlements.ts'
 import { createSessionEventWorker } from '../services/api/src/session-event-worker.ts'
+import { createSessionCommitMetrics } from '../services/api/src/session-commit-metrics.ts'
 import { createSessionIdentityVerificationWorker } from '../services/api/src/session-identity-verification-worker.ts'
 import { PATIENT_TURN_SCHEMA_VERSION } from '../services/api/src/session-contracts.ts'
 import { makePainEpisode } from '../tests/fixtures/pain-episodes.ts'
 import { getE2ECertificate } from './e2e-certificate.mjs'
 import {
+  CompletePatientScenarioProfileSchema,
+  OBSTETRIC_COUNT_FIELDS,
+  PATIENT_CONTEXT_FIELDS,
+  PATIENT_DISCLOSURE_CONTEXT_FIELDS,
+  PATIENT_HISTORY_FIELDS,
   PATIENT_SCENARIO_POLICY_VERSION,
   PATIENT_SCENARIO_PROMPT_VERSION,
-  PATIENT_SCENARIO_SCHEMA_VERSION
+  PATIENT_SCENARIO_SCHEMA_VERSION,
+  scenarioIncludesSexualAbuseHistory
 } from '../services/api/src/patient-profile.ts'
 
 const require = createRequire(new URL('../services/api/package.json', import.meta.url))
 const { Pool } = require('pg')
 const { createClient } = require('redis')
+const { unzipSync } = require('fflate')
+
+function createVerificationScenarioProfile(scenarioSeed, asOf) {
+  const contextRecord = (field) => ({
+    state: 'known',
+    detail: `Synthetic verification scenario fact for ${field}; no demographic inference is used.`,
+    basis: 'established_scenario_fact',
+    interviewRelevance: `This deterministic test record exercises the authored ${field} contract.`
+  })
+  const patientContext = {
+    ...Object.fromEntries(PATIENT_CONTEXT_FIELDS.map((field) => [field, contextRecord(field)])),
+    disclosureContext: Object.fromEntries(
+      PATIENT_DISCLOSURE_CONTEXT_FIELDS.map((field) => [field, contextRecord(`disclosureContext.${field}`)])
+    )
+  }
+  const priorMenstrualPeriod = new Date(asOf.getTime() - 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
+  const countFields = new Set(OBSTETRIC_COUNT_FIELDS)
+  const history = PATIENT_HISTORY_FIELDS.map((field) => {
+    if (field === 'patientConcern') {
+      return { field, status: 'known', value: 'I am worried about what is causing the pain.' }
+    }
+    if (field === 'sexualAbuseHistory') {
+      return scenarioIncludesSexualAbuseHistory(scenarioSeed)
+        ? {
+            field, status: 'known',
+            value: 'The fictional patient reports a prior history; current effects are not established.'
+          }
+        : { field, status: 'negative', value: 'No history of sexual abuse.' }
+    }
+    if (countFields.has(field)) return { field, status: 'known', value: 0 }
+    if (field === 'lastMenstrualPeriod') return { field, status: 'known', value: priorMenstrualPeriod }
+    return { field, status: 'known', value: `Synthetic individually authored test fact for ${field}.` }
+  })
+  const profile = {
+    fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average',
+    reasonForVisit: 'Pelvic pain', diagnosis: 'Endometriosis', painHistoryStatus: 'present',
+    painEpisodes: [makePainEpisode('pain-1', 'pelvic pain', {
+      whatProvokesPalliatesPain: { status: 'known', value: 'Worse with movement and eased by rest.' },
+      painQuality: { status: 'known', value: 'Aching.' },
+      painLocationRadiationWhere: { status: 'known', value: 'Central lower pelvis without radiation.' },
+      'painSeverity0-10': { status: 'known', value: 4 },
+      timePainOnset: { status: 'known', value: 'About two weeks ago.' },
+      constantIntermittentPain: { status: 'known', value: 'Intermittent.' },
+      durationPain: { status: 'known', value: 'About twenty minutes at a time.' }
+    })],
+    vitalSigns: {
+      currentPulse: 76, pulseIrregular: false, pulseQuality: 'normal',
+      bpSitting: { systolic: 118, diastolic: 74 }, bpOrthostaticSupine: null,
+      respiratoryRate: 16, axillaryTemp: null, oralTemp: 36.8,
+      analTemp: null, dermalTemp: null, auralTemp: null
+    },
+    physicalExamFindings: {
+      lungAuscultation: {
+        breathSounds: ['normal'], ralesDistribution: null, rhonchiSeverity: 'none',
+        effectOfCoughing: 'not_assessed', accessoryMuscleUse: false, postureTolerance: 'tolerates_supine'
+      },
+      skinLipsSclera: { skin: 'normal', lips: 'pink', sclera: 'white' }, skinBlanche: 1
+    },
+    history,
+    currentPregnancyStatus: 'not_pregnant', currentMenopausalStatus: 'not_menopausal',
+    patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [], patientContext
+  }
+  const parsed = CompletePatientScenarioProfileSchema.safeParse(profile)
+  if (!parsed.success) {
+    throw new Error(`Phase 2 verifier scenario fixture is invalid: ${JSON.stringify(parsed.error.issues)}`)
+  }
+  return parsed.data
+}
 
 async function getFreePort() {
   const server = createNetServer()
@@ -45,6 +127,76 @@ async function getFreePort() {
   const port = address.port
   await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
   return port
+}
+
+async function runRedisLockWorker(sessionId, ownerToken, database) {
+  const workerSource = `
+    import { createClient } from 'redis'
+    import { createRedisPatientStateStore } from './src/patient-state-store.ts'
+
+    const client = createClient({
+      url: process.env.GPTMD_PHASE2_REDIS_URL,
+      socket: { connectTimeout: 5_000, reconnectStrategy: false }
+    })
+    client.on('error', () => undefined)
+    try {
+      await client.connect()
+      await client.sendCommand(['SELECT', process.env.GPTMD_PHASE2_REDIS_DATABASE])
+      const store = createRedisPatientStateStore(client)
+      const acquired = await store.acquireTurnLock(
+        process.env.GPTMD_PHASE2_LOCK_SESSION_ID,
+        process.env.GPTMD_PHASE2_LOCK_OWNER_TOKEN
+      )
+      if (acquired) {
+        await store.releaseTurnLock(
+          process.env.GPTMD_PHASE2_LOCK_SESSION_ID,
+          process.env.GPTMD_PHASE2_LOCK_OWNER_TOKEN
+        )
+      }
+      process.stdout.write(JSON.stringify({ acquired }))
+    } finally {
+      if (client.isOpen) await client.quit()
+    }
+  `
+  const child = spawn(
+    process.execPath,
+    ['--import', 'tsx', '--input-type=module', '-e', workerSource],
+    {
+      cwd: fileURLToPath(new URL('../services/api/', import.meta.url)),
+      env: {
+        ...process.env,
+        GPTMD_PHASE2_REDIS_URL: isolatedRedisUrl,
+        GPTMD_PHASE2_REDIS_DATABASE: String(database),
+        GPTMD_PHASE2_LOCK_SESSION_ID: sessionId,
+        GPTMD_PHASE2_LOCK_OWNER_TOKEN: ownerToken
+      },
+      stdio: ['ignore', 'pipe', 'ignore']
+    }
+  )
+  let output = ''
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', (chunk) => { output = `${output}${chunk}`.slice(-1024) })
+  return await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => child.kill('SIGTERM'), 15_000)
+    child.once('error', () => {
+      clearTimeout(timeout)
+      reject(new Error('Independent Redis lock worker could not start'))
+    })
+    child.once('close', (code) => {
+      clearTimeout(timeout)
+      if (code !== 0) {
+        reject(new Error('Independent Redis lock worker failed'))
+        return
+      }
+      try {
+        const result = JSON.parse(output)
+        if (typeof result.acquired !== 'boolean') throw new Error('invalid worker result')
+        resolve(result)
+      } catch {
+        reject(new Error('Independent Redis lock worker returned an invalid result'))
+      }
+    })
+  })
 }
 
 async function waitForHttpsServer(port, child) {
@@ -80,19 +232,26 @@ async function buildNuxtForVerifier() {
 
 const env = parseEnv(await readFile(new URL('../.env', import.meta.url), 'utf8'))
 if (!env.DATABASE_URL || !env.REDIS_URL) throw new Error('DATABASE_URL and REDIS_URL are required')
+const isolatedRedisUrl = process.env.GPTMD_PHASE2_REDIS_URL ?? env.REDIS_URL
 
 const apiPort = await getFreePort()
 const supabasePort = await getFreePort()
 const apiBase = `http://127.0.0.1:${apiPort}`
 const supabaseOrigin = `https://localhost:${supabasePort}`
-process.env.NUXT_PUBLIC_API_BASE = apiBase
+process.env.NUXT_PUBLIC_API_BASE = ''
+process.env.NUXT_API_INTERNAL_BASE = apiBase
+process.env.GPTMD_E2E_API_PROXY_TARGET = apiBase
 process.env.NUXT_PUBLIC_SUPABASE_URL = supabaseOrigin
 process.env.NUXT_PUBLIC_SUPABASE_KEY = 'phase-two-verification-test-key'
+console.error('[phase2-verify] Building the isolated Nuxt browser fixture.')
 await buildNuxtForVerifier()
+console.error('[phase2-verify] Nuxt fixture build completed.')
 
-const redis = createClient({ url: process.env.GPTMD_PHASE2_REDIS_URL ?? env.REDIS_URL })
+const redis = createClient({ url: isolatedRedisUrl })
 redis.on('error', () => undefined)
+console.error('[phase2-verify] Connecting to the isolated Redis database.')
 await redis.connect()
+console.error('[phase2-verify] Redis connection established.')
 const databaseConfiguration = await redis.sendCommand(['CONFIG', 'GET', 'databases'])
 const databaseCount = Number(databaseConfiguration?.databases)
 if (!Number.isInteger(databaseCount) || databaseCount < 2) {
@@ -140,18 +299,29 @@ let testPool
 let sessionId
 let patientProfileId
 let apiServer
+let apiReplicaServer
+let apiProcessReplica
+let apiReplicaRedis
+let apiReplicaPool
 let jwksServer
+let openAiMockServer
+let scaleOutIngressServer
+let scaleOutIngressPort
+let scaleOutMockRequests = 0
+const scaleOutIngressSelections = []
 let browserServer
+console.error('[phase2-verify] Creating the disposable PostgreSQL database.')
 let supabaseServer
 let browser
 let browserSessionId
 let browserPatientProfileId
+let scaleOutSessionId
 let tenantId
 let subjectId
 
 try {
   await adminPool.query(`CREATE DATABASE "${temporaryDatabase}"`)
-  testPool = new Pool({ connectionString: testUrl.toString(), max: 2 })
+  testPool = new Pool({ connectionString: testUrl.toString(), max: 4 })
   const migrationFiles = (await readdir(new URL('../services/api/migrations/', import.meta.url)))
     .filter((file) => /^\d{3}_.+\.sql$/.test(file))
     .sort()
@@ -215,32 +385,7 @@ try {
 
   tenantId = `phase2-${randomBytes(6).toString('hex')}`
   subjectId = randomUUID()
-  const profile = {
-    fullName: 'Ari Nguyen', dateOfBirth: '1990-01-01', bodyType: 'average',
-    reasonForVisit: 'Pelvic pain', diagnosis: 'Endometriosis',
-    painHistoryStatus: 'present',
-    painEpisodes: [makePainEpisode('pain-1', 'pelvic pain')],
-    vitalSigns: {
-      currentPulse: 76, pulseIrregular: false, pulseQuality: 'normal',
-      bpSitting: { systolic: 118, diastolic: 74 }, bpOrthostaticSupine: null,
-      respiratoryRate: 16, axillaryTemp: null, oralTemp: 36.8,
-      analTemp: null, dermalTemp: null, auralTemp: null
-    },
-    physicalExamFindings: {
-      lungAuscultation: {
-        breathSounds: ['normal'], ralesDistribution: null, rhonchiSeverity: 'none',
-        effectOfCoughing: 'not_assessed', accessoryMuscleUse: false, postureTolerance: 'tolerates_supine'
-      },
-      skinLipsSclera: { skin: 'normal', lips: 'pink', sclera: 'white' }, skinBlanche: 1
-    },
-    history: [{ field: 'patientConcern', status: 'unknown', value: null }],
-    currentPregnancyStatus: 'unknown', currentMenopausalStatus: 'unknown',
-    patientBeliefs: [], supportedExamFindings: [], supportedTestResults: [],
-    persona: {
-      mood: 'concerned', maturity: 'adult', verbosity: 'moderate',
-      educationLevel: 'college', willingnessToDisclose: 'gradual'
-    }
-  }
+  const profile = createVerificationScenarioProfile('A'.repeat(43), new Date())
   await testPool.query('INSERT INTO tenants (tenant_id) VALUES ($1)', [tenantId])
   await testPool.query(
     `INSERT INTO tenant_entitlements (tenant_id, sessions_enabled, responses_enabled)
@@ -389,8 +534,113 @@ try {
   }
 
   const stateStore = createRedisPatientStateStore(redis)
+  const replicaRedis = redis.duplicate()
+  replicaRedis.on('error', () => undefined)
+  const replicaStateStore = createRedisPatientStateStore(replicaRedis)
+  const coordinationSessionId = randomBytes(32).toString('base64url')
+  const firstReplicaToken = randomUUID()
+  const secondReplicaToken = randomUUID()
+  let firstReplicaOwnsLock = false
+  let secondReplicaOwnsLock = false
+  try {
+    await replicaRedis.connect()
+    await replicaRedis.sendCommand(['SELECT', String(isolatedRedisDatabase)])
+    const firstLockStartedAt = performance.now()
+    firstReplicaOwnsLock = await stateStore.acquireTurnLock(coordinationSessionId, firstReplicaToken)
+    const firstLockDurationMs = performance.now() - firstLockStartedAt
+    if (!firstReplicaOwnsLock) throw new Error('The first Redis client could not acquire a new session lock')
+
+    const contentionStartedAt = performance.now()
+    const secondReplicaAcquiredWhileHeld = await replicaStateStore.acquireTurnLock(
+      coordinationSessionId, secondReplicaToken
+    )
+    const contentionDurationMs = performance.now() - contentionStartedAt
+    if (secondReplicaAcquiredWhileHeld) {
+      secondReplicaOwnsLock = true
+      throw new Error('An independent Redis client acquired a session lock already held by another instance')
+    }
+
+    await stateStore.releaseTurnLock(coordinationSessionId, firstReplicaToken)
+    firstReplicaOwnsLock = false
+    secondReplicaOwnsLock = await replicaStateStore.acquireTurnLock(coordinationSessionId, secondReplicaToken)
+    if (!secondReplicaOwnsLock) throw new Error('An independent Redis client could not acquire the lock after release')
+    await replicaStateStore.releaseTurnLock(coordinationSessionId, secondReplicaToken)
+    secondReplicaOwnsLock = false
+    firstReplicaOwnsLock = await stateStore.acquireTurnLock(coordinationSessionId, firstReplicaToken)
+    if (!firstReplicaOwnsLock) throw new Error('The parent process could not reacquire its released session lock')
+    const processContender = await runRedisLockWorker(
+      coordinationSessionId, randomUUID(), isolatedRedisDatabase
+    )
+    if (processContender.acquired) {
+      throw new Error('A separate Node process acquired a session lock held by the parent process')
+    }
+    await stateStore.releaseTurnLock(coordinationSessionId, firstReplicaToken)
+    firstReplicaOwnsLock = false
+    const processRetry = await runRedisLockWorker(
+      coordinationSessionId, randomUUID(), isolatedRedisDatabase
+    )
+    if (!processRetry.acquired) {
+      throw new Error('A separate Node process could not acquire the session lock after parent release')
+    }
+    console.error(`[phase2-verify] Independent Redis connections serialized a session lock (acquire ${firstLockDurationMs.toFixed(3)} ms; contended attempt ${contentionDurationMs.toFixed(3)} ms); a separate Node process was denied while held and acquired after release.`)
+  } finally {
+    if (firstReplicaOwnsLock) await stateStore.releaseTurnLock(coordinationSessionId, firstReplicaToken)
+    if (secondReplicaOwnsLock) await replicaStateStore.releaseTurnLock(coordinationSessionId, secondReplicaToken)
+    if (replicaRedis.isOpen) await replicaRedis.quit()
+  }
   const principal = { tenantId, subjectId, role: 'learner' }
-  const sessionStore = createPostgresSessionStore(testPool, stateStore)
+  const sessionCommitMetrics = createSessionCommitMetrics()
+  const runtimeMetricSamples = []
+  const recordRuntimeMetric = (operation, elapsedMs) => {
+    runtimeMetricSamples.push({ operation, elapsedMs })
+    sessionCommitMetrics.record(operation, elapsedMs)
+  }
+  let benchmarkPatientProfileId = null
+  const sessionStore = createPostgresSessionStore(testPool, stateStore, {
+    recordHandoffTiming: recordRuntimeMetric
+  })
+  const setupScenario = sessionStore.setupScenario.bind(sessionStore)
+  let concurrentSetupIdempotencyKey = null
+  let concurrentSetupCallCount = 0
+  let resolveConcurrentSetupCalls
+  const bothConcurrentSetupCalls = new Promise((resolve) => {
+    resolveConcurrentSetupCalls = resolve
+  })
+  sessionStore.setupScenario = async (...args) => {
+    if (args[1] === sessionId && args[2] === concurrentSetupIdempotencyKey) {
+      concurrentSetupCallCount += 1
+      if (concurrentSetupCallCount === 2) resolveConcurrentSetupCalls()
+    }
+    try {
+      return await setupScenario(...args)
+    } catch (error) {
+      const diagnostic = error && typeof error === 'object' && Array.isArray(error.issues)
+        ? {
+            name: error.name,
+            issues: error.issues.map((issue) => ({
+              path: issue.path,
+              code: issue.code,
+              message: issue.message
+            }))
+          }
+        : error instanceof Error
+          ? { name: error.name, message: error.message }
+          : { type: typeof error }
+      console.error('[phase2-verify] Scenario setup store diagnostic:', JSON.stringify(diagnostic))
+      throw error
+    }
+  }
+  const waitForConcurrentSetupCall = async () => {
+    let timeout
+    try {
+      await Promise.race([
+        bothConcurrentSetupCalls,
+        new Promise((resolve) => { timeout = setTimeout(resolve, 3_000) })
+      ])
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
   const providerTokenReservations = createPostgresProviderTokenReservationStore(testPool)
   const sessionArchiveStore = createPostgresSessionArchiveStore(testPool)
   const sessionArchiveErrors = []
@@ -448,11 +698,22 @@ try {
   let scenarioGenerationCount = 0
   const patientTurnGenerationCounts = new Map()
   const generatedScenarios = new Map()
-  apiServer = createApiApp({
+  let holdNextPatientTurn = false
+  let resolvePatientTurnGenerationStarted
+  let releasePatientTurnGeneration
+  const patientTurnGenerationStarted = new Promise((resolve) => {
+    resolvePatientTurnGenerationStarted = resolve
+  })
+  const patientTurnGenerationGate = new Promise((resolve) => {
+    releasePatientTurnGeneration = resolve
+  })
+  const apiDependencies = {
     redis: { get isOpen() { return redis.isOpen }, connect: () => redis.connect(), ping: () => redis.ping() },
     postgres: { query: () => testPool.query('SELECT 1') },
     openaiConfigured: true,
     generateResponse: null,
+    authSessionStore: createPostgresAuthSessionStore(testPool),
+    authSessionCookieSecure: true,
     reserveProviderTokens: (input) => providerTokenReservations.reserve(input),
     sessionArchiveStore,
     tokenEntitlementStore,
@@ -466,45 +727,56 @@ try {
       }
       scenarioGenerationCount += 1
       const setupGeneration = scenarioGenerationCount
+      if (setupGeneration === 1) await waitForConcurrentSetupCall()
       const conversationId = setupGeneration === 1
         ? 'verification-conversation'
         : `verification-conversation-${setupGeneration}`
       const usage = setupGeneration === 1
-        ? setupUsage
-        : { ...setupUsage, responseId: `${setupUsage.responseId}-${setupGeneration}` }
+        ? { provider: 'openai', ...setupUsage }
+        : { provider: 'openai', ...setupUsage, responseId: `${setupUsage.responseId}-${setupGeneration}` }
       const reservation = await reserveTokens?.(900, 8_192)
       const addonTokensUsed = await reservation?.settle(usage.responseId, usage.totalTokens) ?? false
       generatedScenarios.set(scenarioSeed, { conversationId, usage })
       return {
-        profile, conversationId, responseId: usage.responseId,
+        profile: createVerificationScenarioProfile(scenarioSeed, asOf),
+        conversationId, provider: 'openai', responseId: usage.responseId,
         usage, addonTokensUsed, abandonedConversationIds: []
       }
     },
     generatePatientTurn: async (context, _recordTiming, reserveTokens) => {
+      const benchmarkTurn = context.scenarioId === benchmarkPatientProfileId
       if (context.versions.schemaVersion !== PATIENT_TURN_SCHEMA_VERSION ||
-          !context.conversationId.startsWith('verification-conversation') ||
-          context.learnerMessage !== 'What is your biggest concern?') {
+          !context.conversationId?.startsWith('verification-conversation') ||
+          (!benchmarkTurn && context.learnerMessage !== 'What is your biggest concern?')) {
         throw new Error('The patient-turn route did not receive the pinned scenario Conversation and learner question')
       }
       const conversationTurnCount = (patientTurnGenerationCounts.get(context.conversationId) ?? 0) + 1
       patientTurnGenerationCounts.set(context.conversationId, conversationTurnCount)
+      if (holdNextPatientTurn) {
+        holdNextPatientTurn = false
+        resolvePatientTurnGenerationStarted()
+        await patientTurnGenerationGate
+      }
       const usage = context.conversationId === 'verification-conversation'
-        ? patientTurnUsage
-        : { ...patientTurnUsage, responseId: `${patientTurnUsage.responseId}-${context.scenarioId}` }
-      const reservation = await reserveTokens?.(120, 1_024)
-      await reservation?.settle(usage.responseId, usage.totalTokens)
+        ? { provider: 'openai', ...patientTurnUsage }
+        : { provider: 'openai', ...patientTurnUsage, responseId: `${patientTurnUsage.responseId}-${context.scenarioId}` }
+      if (!benchmarkTurn) {
+        const reservation = await reserveTokens?.(120, 1_024)
+        await reservation?.settle(usage.responseId, usage.totalTokens)
+      }
       return {
         responseId: usage.responseId,
+        provider: 'openai',
         output: {
           patientResponse: 'I am worried about what is causing the pain.',
-          proposedFacts: [{ field: 'patientConcern', value: 'I am worried about what is causing the pain.' }],
-          historyCoverage: ['patientConcern'],
-          disclosedHistoryFields: ['patientConcern'],
+          proposedFacts: [],
+          historyCoverage: benchmarkTurn ? [] : ['patientConcern'],
+          disclosedHistoryFields: benchmarkTurn ? [] : ['patientConcern'],
           painHistoryCoverage: [],
           painDisclosures: [],
           proposedPainFacts: []
         },
-        providerUsage: usage
+        providerUsage: benchmarkTurn ? null : usage
       }
     },
     createTranscriptionCall: null,
@@ -512,13 +784,284 @@ try {
     model: 'gpt-6-luna',
     jwt: { secret: null, issuer: testIssuer, audience: 'authenticated', jwksUrl },
     sessionStore,
+    recordSessionCommitTiming: recordRuntimeMetric,
     requestRateLimitStore: createRedisRequestRateLimitStore(redis),
+    providerCapacityStore: createRedisProviderCapacityAdmissionStore(redis),
     allowedOrigins: [webOrigin]
-  }).listen(apiPort, '127.0.0.1')
+  }
+  apiServer = createApiApp(apiDependencies).listen(apiPort, '127.0.0.1')
   await once(apiServer, 'listening')
   const address = apiServer.address()
   if (!address || typeof address === 'string') throw new Error('Setup verification API did not bind to a TCP port')
   if (address.port !== apiPort) throw new Error('Setup verification API bound to an unexpected port')
+  const apiReplicaPort = await getFreePort()
+  const apiReplicaBase = `http://127.0.0.1:${apiReplicaPort}`
+  apiReplicaRedis = redis.duplicate()
+  apiReplicaRedis.on('error', () => undefined)
+  await apiReplicaRedis.connect()
+  await apiReplicaRedis.sendCommand(['SELECT', String(isolatedRedisDatabase)])
+  apiReplicaPool = new Pool({ connectionString: testUrl.toString(), max: 4 })
+  const apiReplicaProviderTokenReservations = createPostgresProviderTokenReservationStore(apiReplicaPool)
+  const apiReplicaDependencies = {
+    ...apiDependencies,
+    redis: {
+      get isOpen() { return apiReplicaRedis.isOpen },
+      connect: () => apiReplicaRedis.connect(),
+      ping: () => apiReplicaRedis.ping()
+    },
+    postgres: { query: () => apiReplicaPool.query('SELECT 1') },
+    authSessionStore: createPostgresAuthSessionStore(apiReplicaPool),
+    reserveProviderTokens: (input) => apiReplicaProviderTokenReservations.reserve(input),
+    sessionArchiveStore: createPostgresSessionArchiveStore(apiReplicaPool),
+    tokenEntitlementStore: createPostgresTokenEntitlementStore(apiReplicaPool),
+    sessionStore: createPostgresSessionStore(
+      apiReplicaPool, createRedisPatientStateStore(apiReplicaRedis)
+    ),
+    requestRateLimitStore: createRedisRequestRateLimitStore(apiReplicaRedis),
+    providerCapacityStore: createRedisProviderCapacityAdmissionStore(apiReplicaRedis)
+  }
+  apiReplicaServer = createApiApp(apiReplicaDependencies).listen(apiReplicaPort, '127.0.0.1')
+  await once(apiReplicaServer, 'listening')
+  const apiProcessPort = await getFreePort()
+  const apiProcessBase = `http://127.0.0.1:${apiProcessPort}`
+  const openAiMockPort = await getFreePort()
+  openAiMockServer = createHttpServer((_request, response) => {
+    scaleOutMockRequests += 1
+    response.writeHead(500, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ error: { message: 'Unexpected provider request in scale-out verification' } }))
+  })
+  openAiMockServer.listen(openAiMockPort, '127.0.0.1')
+  await once(openAiMockServer, 'listening')
+  const childRedisUrl = new URL(isolatedRedisUrl)
+  childRedisUrl.pathname = `/${isolatedRedisDatabase}`
+  const startScaleOutApiProcess = () => {
+    const child = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], {
+      cwd: fileURLToPath(new URL('../services/api/', import.meta.url)),
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        NODE_ENV: 'test',
+        HOST: '127.0.0.1',
+        PORT: String(apiProcessPort),
+        DATABASE_URL: testUrl.toString(),
+        REDIS_URL: childRedisUrl.toString(),
+        OPENAI_API_KEY: 'phase2-verification-no-network-key',
+        OPENAI_BASE_URL: `http://127.0.0.1:${openAiMockPort}/v1`,
+        API_AUTH_JWT_ISSUER: testIssuer,
+        API_AUTH_JWT_AUDIENCE: 'authenticated',
+        API_AUTH_JWT_JWKS_URL: jwksUrl
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    let recentOutput = ''
+    for (const stream of [child.stdout, child.stderr]) {
+      stream?.on('data', (chunk) => {
+        recentOutput = `${recentOutput}${chunk.toString()}`.slice(-2_000)
+      })
+    }
+    child.verificationOutput = () => recentOutput
+    return child
+  }
+  const waitForScaleOutApiProcess = async (child) => {
+    let readinessFailure = 'API readiness request did not return HTTP 200'
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      if (child.exitCode !== null) {
+        throw new Error(`Independent API process exited before readiness: ${child.verificationOutput()}`)
+      }
+      try {
+        const response = await fetch(`${apiProcessBase}/readyz`, { signal: AbortSignal.timeout(1_000) })
+        if (response.status === 200) return
+        readinessFailure = `readiness returned HTTP ${response.status}`
+      } catch (error) {
+        readinessFailure = error instanceof Error ? error.message : 'unknown readiness error'
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+    throw new Error(`Independent API process did not become ready (${readinessFailure}): ${child.verificationOutput()}`)
+  }
+  apiProcessReplica = startScaleOutApiProcess()
+  await waitForScaleOutApiProcess(apiProcessReplica)
+  const scaleOutBackends = [apiBase, apiProcessBase]
+  let scaleOutNextBackend = 0
+  scaleOutIngressServer = createHttpServer((request, response) => {
+    const backendIndex = scaleOutNextBackend++ % scaleOutBackends.length
+    scaleOutIngressSelections.push(backendIndex)
+    const backend = new URL(scaleOutBackends[backendIndex])
+    const upstream = httpRequest({
+      hostname: backend.hostname,
+      port: backend.port,
+      path: request.url ?? '/',
+      method: request.method,
+      headers: { ...request.headers, host: backend.host }
+    }, (upstreamResponse) => {
+      response.writeHead(upstreamResponse.statusCode ?? 502, upstreamResponse.headers)
+      upstreamResponse.pipe(response)
+    })
+    upstream.on('error', (error) => {
+      if (!response.headersSent) response.writeHead(502, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({
+        error: error.message,
+        backendIndex,
+        childOutput: backendIndex === 1 ? apiProcessReplica?.verificationOutput() : undefined
+      }))
+    })
+    request.pipe(upstream)
+  })
+  scaleOutIngressPort = await getFreePort()
+  scaleOutIngressServer.listen(scaleOutIngressPort, '127.0.0.1')
+  await once(scaleOutIngressServer, 'listening')
+  const scaleOutIngressBase = `http://127.0.0.1:${scaleOutIngressPort}`
+  const scaleOutHeaders = { authorization: `Bearer ${token}`, 'x-gptmd-tenant-id': tenantId }
+  const readScaleOutJson = async (response, label) => {
+    const body = await response.text()
+    try {
+      return JSON.parse(body)
+    } catch {
+      throw new Error(`${label} returned non-JSON HTTP ${response.status}: ${body.slice(0, 500)}`)
+    }
+  }
+  const ingressSelectionStart = scaleOutIngressSelections.length
+  for (let requestIndex = 0; requestIndex < 2; requestIndex += 1) {
+    const response = await fetch(`${scaleOutIngressBase}/api/account/tenants`, { headers: scaleOutHeaders })
+    const result = await readScaleOutJson(response, `No-affinity ingress request ${requestIndex + 1}`)
+    if (response.status !== 200 || result.memberships?.[0]?.tenantId !== tenantId) {
+      throw new Error(`No-affinity ingress request ${requestIndex + 1} failed through an API process: ${JSON.stringify(result)}`)
+    }
+  }
+  const scaleOutSessionKey = `verify-scale-session-${randomBytes(6).toString('hex')}`
+  const scaleOutCreateHeaders = { ...scaleOutHeaders, 'idempotency-key': scaleOutSessionKey }
+  const scaleOutCreateResponses = await Promise.all([
+    fetch(`${scaleOutIngressBase}/api/sessions`, { method: 'POST', headers: scaleOutCreateHeaders }),
+    fetch(`${scaleOutIngressBase}/api/sessions`, { method: 'POST', headers: scaleOutCreateHeaders })
+  ])
+  const scaleOutCreatedSessions = await Promise.all(scaleOutCreateResponses.map(
+    (response, index) => readScaleOutJson(response, `Ingress session creation ${index + 1}`)
+  ))
+  scaleOutSessionId = scaleOutCreatedSessions[0]?.sessionId
+  const ingressBackendSet = new Set(scaleOutIngressSelections.slice(ingressSelectionStart))
+  if (scaleOutCreateResponses.some((response) => response.status !== 201) ||
+      scaleOutCreatedSessions.some((session) => session.sessionId !== scaleOutSessionId) ||
+      !/^[A-Za-z0-9_-]{43}$/.test(scaleOutSessionId ?? '') || ingressBackendSet.size !== 2) {
+    throw new Error(`Two-process ingress switching did not preserve one idempotent session: ${JSON.stringify({
+      statuses: scaleOutCreateResponses.map((response) => response.status),
+      sessions: scaleOutCreatedSessions,
+      selectedBackends: [...ingressBackendSet]
+    })}`)
+  }
+
+  const scaleOutCapacityStore = createRedisProviderCapacityAdmissionStore(redis)
+  const scaleOutCapacityLeases = []
+  try {
+    for (let index = 0; index < DEFAULT_PROVIDER_CAPACITY_LIMITS.maxConcurrent; index += 1) {
+      const leaseId = await scaleOutCapacityStore.tryAcquire(
+        'interactive', DEFAULT_PROVIDER_CAPACITY_LIMITS, DEFAULT_PROVIDER_CAPACITY_LEASE_MS
+      )
+      if (!leaseId) throw new Error('Could not saturate the shared provider capacity for ingress acceptance')
+      scaleOutCapacityLeases.push(leaseId)
+    }
+    if (scaleOutNextBackend % 2 === 0) {
+      const readyResponse = await fetch(`${scaleOutIngressBase}/readyz`)
+      if (readyResponse.status !== 200) throw new Error('Scale-out ingress could not select the process before saturation')
+    }
+    const mockRequestCountBeforeSaturation = scaleOutMockRequests
+    const saturationResponse = await fetch(
+      `${scaleOutIngressBase}/api/sessions/${scaleOutSessionId}/setup`,
+      { method: 'POST', headers: { ...scaleOutHeaders, 'idempotency-key': `verify-scale-saturation-${randomBytes(5).toString('hex')}` } }
+    )
+    const saturationResult = await readScaleOutJson(saturationResponse, 'Saturated setup request')
+    if (scaleOutIngressSelections.at(-1) !== 1 || saturationResponse.status !== 503 ||
+        scaleOutMockRequests !== mockRequestCountBeforeSaturation) {
+      throw new Error(`Saturated API process did not reject setup before provider work: ${JSON.stringify({
+        selectedBackend: scaleOutIngressSelections.at(-1),
+        status: saturationResponse.status,
+        result: saturationResult,
+        providerRequests: scaleOutMockRequests - mockRequestCountBeforeSaturation
+      })}`)
+    }
+  } finally {
+    await Promise.all(scaleOutCapacityLeases.map((leaseId) => scaleOutCapacityStore.release(leaseId)))
+  }
+
+  apiProcessReplica.kill('SIGTERM')
+  await once(apiProcessReplica, 'exit')
+  apiProcessReplica = startScaleOutApiProcess()
+  await waitForScaleOutApiProcess(apiProcessReplica)
+  if (scaleOutNextBackend % 2 === 0) {
+    const readyResponse = await fetch(`${scaleOutIngressBase}/readyz`)
+    if (readyResponse.status !== 200) throw new Error('Scale-out ingress could not select the restarted API process')
+  }
+  const retriedAfterRestart = await fetch(`${scaleOutIngressBase}/api/sessions`, {
+    method: 'POST', headers: scaleOutCreateHeaders
+  })
+  const retriedAfterRestartSession = await readScaleOutJson(retriedAfterRestart, 'Session retry after API restart')
+  if (retriedAfterRestart.status !== 201 || retriedAfterRestartSession.sessionId !== scaleOutSessionId) {
+    throw new Error('API process restart did not preserve shared PostgreSQL session creation idempotency')
+  }
+  console.error(`[phase2-verify] Two API OS processes behind a loopback round-robin ingress shared PostgreSQL and Redis; session creation survived backend switching and process restart, and shared-capacity saturation was rejected before provider I/O.`)
+  const providerCapacityStore = createRedisProviderCapacityAdmissionStore(redis)
+  const providerCapacityReplicaStore = createRedisProviderCapacityAdmissionStore(apiReplicaRedis)
+  const sharedCapacityLimits = DEFAULT_PROVIDER_CAPACITY_LIMITS
+  const leases = []
+  try {
+    const setupLease = await providerCapacityStore.tryAcquire(
+      'setup', sharedCapacityLimits, DEFAULT_PROVIDER_CAPACITY_LEASE_MS
+    )
+    if (!setupLease) throw new Error('The first replica could not acquire the shared setup lease')
+    leases.push([providerCapacityStore, setupLease])
+    let replicaConfigMismatchRejected = false
+    try {
+      await providerCapacityReplicaStore.tryAcquire('interactive', {
+        ...sharedCapacityLimits,
+        maxConcurrent: sharedCapacityLimits.maxConcurrent + 1
+      }, DEFAULT_PROVIDER_CAPACITY_LEASE_MS)
+    } catch {
+      replicaConfigMismatchRejected = true
+    }
+    if (!replicaConfigMismatchRejected) {
+      throw new Error('A replica with a different global capacity configuration was not rejected')
+    }
+    const setupReplicaLease = await providerCapacityReplicaStore.tryAcquire(
+      'setup', sharedCapacityLimits, DEFAULT_PROVIDER_CAPACITY_LEASE_MS
+    )
+    if (!setupReplicaLease) throw new Error('The second replica could not acquire the second shared setup lease')
+    leases.push([providerCapacityReplicaStore, setupReplicaLease])
+    if (await providerCapacityStore.tryAcquire(
+      'setup', sharedCapacityLimits, DEFAULT_PROVIDER_CAPACITY_LEASE_MS
+    ) !== null) {
+      throw new Error('A second replica exceeded the shared setup reservation')
+    }
+    const interactiveLease = await providerCapacityStore.tryAcquire(
+      'interactive', sharedCapacityLimits, DEFAULT_PROVIDER_CAPACITY_LEASE_MS
+    )
+    if (!interactiveLease) throw new Error('Interactive work could not use its globally reserved slot')
+    leases.push([providerCapacityStore, interactiveLease])
+    const secondInteractiveLease = await providerCapacityReplicaStore.tryAcquire(
+      'interactive', sharedCapacityLimits, DEFAULT_PROVIDER_CAPACITY_LEASE_MS
+    )
+    if (!secondInteractiveLease) throw new Error('A second interactive replica could not use reserved capacity')
+    leases.push([providerCapacityReplicaStore, secondInteractiveLease])
+    if (await providerCapacityStore.tryAcquire(
+      'interactive', sharedCapacityLimits, DEFAULT_PROVIDER_CAPACITY_LEASE_MS
+    ) !== null) {
+      throw new Error('Replicas exceeded the shared provider concurrency ceiling')
+    }
+  } finally {
+    await Promise.all(leases.map(([store, leaseId]) => store.release(leaseId)))
+  }
+  const recoveredSetupLease = await providerCapacityReplicaStore.tryAcquire(
+    'setup', sharedCapacityLimits, 60_000
+  )
+  if (!recoveredSetupLease) throw new Error('A released cross-replica provider lease was not reusable')
+  await providerCapacityReplicaStore.release(recoveredSetupLease)
+  const orphanedLease = await providerCapacityStore.tryAcquire('interactive', sharedCapacityLimits, 1_000)
+  if (!orphanedLease) throw new Error('A provider lease could not be acquired for expiry recovery')
+  await new Promise((resolve) => setTimeout(resolve, 1_100))
+  const expiredLeaseReplacement = await providerCapacityReplicaStore.tryAcquire(
+    'interactive', sharedCapacityLimits, 1_000
+  )
+  if (!expiredLeaseReplacement) throw new Error('An abandoned provider lease did not expire for another replica')
+  await providerCapacityReplicaStore.release(expiredLeaseReplacement)
+  console.error('[phase2-verify] Cross-replica Redis provider admission passed.')
   const authHeaders = { authorization: `Bearer ${token}`, 'x-gptmd-tenant-id': tenantId }
   const membershipsResponse = await fetch(`${apiBase}/api/account/tenants`, {
     headers: { authorization: `Bearer ${token}` }
@@ -541,17 +1084,51 @@ try {
   if (forgedTokenResponse.status !== 401) {
     throw new Error('The real Express API accepted a token with a forged ES256 signature')
   }
-  const createdResponse = await fetch(`${apiBase}/api/sessions`, { method: 'POST', headers: authHeaders })
-  const createdSession = await createdResponse.json()
-  if (createdResponse.status !== 201 || createdSession.status !== 'initializing' ||
+  const sessionCreateKey = `verify-session-${randomBytes(6).toString('hex')}`
+  const sessionCreateHeaders = { ...authHeaders, 'idempotency-key': sessionCreateKey }
+  const concurrentCreateResponses = await Promise.all([
+    fetch(`${apiBase}/api/sessions`, { method: 'POST', headers: sessionCreateHeaders }),
+    fetch(`${apiBase}/api/sessions`, { method: 'POST', headers: sessionCreateHeaders })
+  ])
+  const concurrentCreatedSessions = await Promise.all(concurrentCreateResponses.map((response) => response.json()))
+  const createdSession = concurrentCreatedSessions[0]
+  if (concurrentCreateResponses.some((response) => response.status !== 201) ||
+      concurrentCreatedSessions.some((session) => session.sessionId !== createdSession.sessionId) ||
+      createdSession.status !== 'initializing' ||
       !/^[A-Za-z0-9_-]{43}$/.test(createdSession.sessionId ?? '') ||
       createdSession.versions?.promptVersion !== PATIENT_SCENARIO_PROMPT_VERSION ||
       createdSession.versions?.modelVersion !== 'gpt-6-luna' ||
       createdSession.versions?.schemaVersion !== PATIENT_SCENARIO_SCHEMA_VERSION ||
       createdSession.versions?.policyVersion !== PATIENT_SCENARIO_POLICY_VERSION) {
-    throw new Error(`API did not create the authenticated session: ${JSON.stringify(createdSession)}`)
+    throw new Error(`Concurrent same-key session creation did not return one authenticated session: ${JSON.stringify({
+      statuses: concurrentCreateResponses.map((response) => response.status),
+      sessions: concurrentCreatedSessions
+    })}`)
   }
   sessionId = createdSession.sessionId
+  const repeatedCreateResponse = await fetch(`${apiBase}/api/sessions`, {
+    method: 'POST', headers: sessionCreateHeaders
+  })
+  const repeatedCreatedSession = await repeatedCreateResponse.json()
+  if (repeatedCreateResponse.status !== 201 || repeatedCreatedSession.sessionId !== sessionId) {
+    throw new Error('Repeating authenticated session creation with the same idempotency key did not return the original session')
+  }
+  const conflictingCreateResponse = await fetch(`${apiBase}/api/sessions`, {
+    method: 'POST',
+    headers: { ...sessionCreateHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ groupCode: 'different-group' })
+  })
+  const conflictingCreatedSession = await conflictingCreateResponse.json()
+  const ownedSessionCountAfterConflict = await testPool.query(
+    `SELECT count(*)::int AS count FROM app_sessions WHERE tenant_id = $1 AND subject_id = $2`,
+    [tenantId, subjectId]
+  )
+  const expectedOwnedSessionCountAfterConflict = scaleOutSessionId ? 2 : 1
+  if (conflictingCreateResponse.status !== 409 ||
+      conflictingCreatedSession.error !== 'Session creation key was already used with a different request' ||
+      ownedSessionCountAfterConflict.rows[0]?.count !== expectedOwnedSessionCountAfterConflict) {
+    throw new Error('Reusing a session-creation key with changed request data did not conflict without creating another session')
+  }
   const storedIdentity = await testPool.query(
     `SELECT patient_profile_id FROM app_sessions WHERE session_id = $1 AND tenant_id = $2 AND subject_id = $3`,
     [sessionId, tenantId, subjectId]
@@ -559,40 +1136,47 @@ try {
   patientProfileId = storedIdentity.rows[0]?.patient_profile_id
   if (!patientProfileId) throw new Error('PostgreSQL did not persist the reserved patient-profile ID')
 
-  const setupKey = `verify-setup-${randomBytes(6).toString('hex')}`
+  const setupKey = `verify-setup-concurrent-${randomBytes(6).toString('hex')}`
+  concurrentSetupIdempotencyKey = setupKey
   const sendSetup = () => fetch(`${apiBase}/api/sessions/${sessionId}/setup`, {
     method: 'POST', headers: { ...authHeaders, 'idempotency-key': setupKey }
   })
-  const setupResponse = await sendSetup()
-  const setup = await setupResponse.json()
+  const [setupResponse, concurrentSetupResponse] = await Promise.all([sendSetup(), sendSetup()])
+  const [setup, concurrentSetup] = await Promise.all([setupResponse.json(), concurrentSetupResponse.json()])
   if (setupResponse.status !== 200 || setup.status !== 'ready' || setup.sessionId !== sessionId ||
+      concurrentSetupResponse.status !== 200 || JSON.stringify(concurrentSetup) !== JSON.stringify(setup) ||
+      concurrentSetupCallCount !== 2 || scenarioGenerationCount !== 1 ||
       setup.readiness?.profile !== true || setup.readiness?.redis !== true ||
       setup.readiness?.conversation !== true || setup.patient?.fullName !== profile.fullName ||
       setup.addonSpendNotice !== true ||
       setup.patient?.dateOfBirth !== profile.dateOfBirth || setup.patient?.reasonForVisit !== profile.reasonForVisit ||
       Object.hasOwn(setup.patient ?? {}, 'diagnosis')) {
-    throw new Error(`API setup did not return the learner-safe ready profile: ${JSON.stringify(setup)}`)
+    throw new Error(`Concurrent same-key API setup did not reuse one learner-safe ready profile: ${JSON.stringify({
+      first: setup, concurrent: concurrentSetup, generations: scenarioGenerationCount,
+      setupCalls: concurrentSetupCallCount
+    })}`)
   }
   const scenarioRow = await testPool.query(
-    `SELECT scenario_id, profile_digest, provider_conversation_id, prompt_version,
+    `SELECT scenario_id, profile_digest, provider_conversation_id, scenario_provider, prompt_version,
             model_version, schema_version, policy_version
      FROM patient_scenarios WHERE session_id = $1`, [sessionId]
   )
   const liveSetup = await stateStore.read(sessionId)
   if (scenarioRow.rows.length !== 1 || scenarioRow.rows[0]?.scenario_id !== patientProfileId ||
       scenarioRow.rows[0]?.provider_conversation_id !== 'verification-conversation' ||
+      scenarioRow.rows[0]?.scenario_provider !== 'openai' ||
       scenarioRow.rows[0]?.prompt_version !== PATIENT_SCENARIO_PROMPT_VERSION ||
       scenarioRow.rows[0]?.model_version !== 'gpt-6-luna' ||
       scenarioRow.rows[0]?.schema_version !== PATIENT_SCENARIO_SCHEMA_VERSION ||
       scenarioRow.rows[0]?.policy_version !== PATIENT_SCENARIO_POLICY_VERSION ||
       liveSetup?.state.status !== 'ready' || liveSetup.patientProfileId !== patientProfileId ||
-      liveSetup.conversationId !== 'verification-conversation' ||
+      liveSetup.conversationId !== 'verification-conversation' || liveSetup.provider !== 'openai' ||
       liveSetup.profileDigest !== scenarioRow.rows[0]?.profile_digest ||
       liveSetup.setupProjection.fullName !== profile.fullName) {
     throw new Error('Scenario, Conversation ID, and learner setup projection did not persist across PostgreSQL and Redis')
   }
   const identityRows = await testPool.query(
-    `SELECT session_id, tenant_id, subject_id, patient_profile_id, provider_conversation_id,
+    `SELECT session_id, tenant_id, subject_id, patient_profile_id, provider_conversation_id, scenario_provider,
             scenario_fingerprint, schema_version
      FROM session_identity_binding WHERE session_id = $1`,
     [sessionId]
@@ -602,6 +1186,7 @@ try {
       identity?.tenant_id !== tenantId || identity?.subject_id !== subjectId ||
       identity?.patient_profile_id !== patientProfileId ||
       identity?.provider_conversation_id !== 'verification-conversation' ||
+      identity?.scenario_provider !== 'openai' ||
       identity?.scenario_fingerprint !== scenarioRow.rows[0]?.profile_digest ||
       Number(identity?.schema_version) !== PATIENT_SCENARIO_SCHEMA_VERSION) {
     throw new Error('PostgreSQL did not persist the complete immutable session identity and scenario fingerprint')
@@ -707,10 +1292,25 @@ try {
   }
   const worker = createSessionEventWorker(redis, testPool, { consumerName: `verify-${process.pid}`, blockMs: 1 })
   await worker.ensureGroup()
-  const setupUsageEvents = await worker.processOnce()
-  if (setupUsageEvents !== 1) {
+  let setupEventsProcessed = 0
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const processed = await worker.processOnce()
+    setupEventsProcessed += processed
+    const saturationAudits = await testPool.query(
+      `SELECT event_type FROM session_scenario_generation_audits WHERE session_id = $1`,
+      [scaleOutSessionId]
+    )
+    if (saturationAudits.rows.length === 1) break
+    if (processed === 0) await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  const scaleOutSaturationAudit = await testPool.query(
+    `SELECT event_type FROM session_scenario_generation_audits WHERE session_id = $1`,
+    [scaleOutSessionId]
+  )
+  if (setupEventsProcessed < 1 || scaleOutSaturationAudit.rows.length !== 1 ||
+      scaleOutSaturationAudit.rows[0]?.event_type !== 'scenario_generation_failure') {
     const streamLength = await redis.sendCommand(['XLEN', streamKey])
-    throw new Error(`Setup provider-usage event was not persisted exactly once: processed=${setupUsageEvents}, streamLength=${streamLength}`)
+    throw new Error(`Cross-process provider saturation did not persist its failure audit: processed=${setupEventsProcessed}, auditRows=${scaleOutSaturationAudit.rows.length}, streamLength=${streamLength}`)
   }
   const durableSetupUsage = await testPool.query(
     `SELECT operation, provider_response_id, input_tokens, output_tokens
@@ -726,19 +1326,38 @@ try {
   await assertPersistedStreamEntriesWereTrimmed('setup usage')
   const turnId = `turn-${randomBytes(6).toString('hex')}`
   const learnerMessage = 'What is your biggest concern?'
-  const submitTurn = (text = learnerMessage) => fetch(`${apiBase}/api/sessions/${sessionId}/turns`, {
+  const submitTurn = (text = learnerMessage, base = apiBase) => fetch(`${base}/api/sessions/${sessionId}/turns`, {
     method: 'POST',
     headers: { ...authHeaders, 'content-type': 'application/json' },
     body: JSON.stringify({ turnId, text, modality: 'realtime_transcription' })
   })
-  const acceptedTurnResponse = await submitTurn()
+  holdNextPatientTurn = true
+  const firstReplicaTurn = submitTurn()
+  let replicaContentionMs
+  try {
+    await Promise.race([
+      patientTurnGenerationStarted,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('First API replica did not reach the provider stub')), 3_000))
+    ])
+    const replicaContentionStartedAt = performance.now()
+    const replicaContentionResponse = await submitTurn(learnerMessage, apiReplicaBase)
+    replicaContentionMs = performance.now() - replicaContentionStartedAt
+    const replicaContention = await replicaContentionResponse.json()
+    if (replicaContentionResponse.status !== 409 ||
+        replicaContention.error !== 'Another turn is being processed for this session') {
+      throw new Error('The independent API application instance did not observe the shared Redis turn lock')
+    }
+  } finally {
+    releasePatientTurnGeneration()
+  }
+  const acceptedTurnResponse = await firstReplicaTurn
   const acceptedTurnResult = await acceptedTurnResponse.json()
   if (acceptedTurnResponse.status !== 200 || acceptedTurnResult.turnId !== turnId ||
       acceptedTurnResult.text !== 'I am worried about what is causing the pain.' ||
       acceptedTurnResult.addonSpendNotice !== true) {
     throw new Error(`Authenticated Express turn route returned status ${acceptedTurnResponse.status}: ${JSON.stringify(acceptedTurnResult)}`)
   }
-  const duplicateTurnResponse = await submitTurn()
+  const duplicateTurnResponse = await submitTurn(learnerMessage, apiReplicaBase)
   const duplicateTurnResult = await duplicateTurnResponse.json()
   if (duplicateTurnResponse.status !== 200 || JSON.stringify(duplicateTurnResult) !== JSON.stringify(acceptedTurnResult) ||
       patientTurnGenerationCounts.get('verification-conversation') !== 1) {
@@ -748,6 +1367,7 @@ try {
   if (conflictingTurnResponse.status !== 409 || patientTurnGenerationCounts.get('verification-conversation') !== 1) {
     throw new Error('Reusing an API turn ID with different learner input was not rejected before generation')
   }
+  console.error(`[phase2-verify] Two independent API application instances shared PostgreSQL and separate Redis clients: the second instance observed the first instance's in-flight per-session turn lock in ${replicaContentionMs.toFixed(3)} ms and returned the saved idempotent retry after commit.`)
   const acknowledgedNoticeResponse = await fetch(
     `${apiBase}/api/sessions/${sessionId}/addon-spend-notice/acknowledge`,
     { method: 'POST', headers: authHeaders }
@@ -761,8 +1381,53 @@ try {
   const live = await stateStore.read(sessionId)
   const turn = live?.acceptedTurns[0]
   if (!turn || live.acceptedTurns.length !== 1 || live.state.currentTurnSequence !== 1 ||
-      turn.learnerMessage !== learnerMessage || turn.disclosedHistoryFields[0] !== 'patientConcern') {
+      turn.learnerMessage !== learnerMessage || turn.disclosedHistoryFields[0] !== 'patientConcern' ||
+      turn.patientReportedFacts.length !== 0 ||
+      turn.disclosedFactIds[0] !== `seed:${patientProfileId}:patientConcern`) {
     throw new Error('Authenticated API turn did not update Redis state and disclose the asked patient fact exactly once')
+  }
+
+  const learnerAudio = Buffer.from('phase2-synthetic-learner-audio-webm-v1')
+  const unconsentedAudioResponse = await fetch(`${apiBase}/api/sessions/${sessionId}/audio-recording/0/0`, {
+    method: 'PUT',
+    headers: { ...authHeaders, 'content-type': 'audio/webm' },
+    body: learnerAudio
+  })
+  if (unconsentedAudioResponse.status !== 403) {
+    throw new Error('The authenticated learner audio-upload route accepted bytes before explicit recording consent')
+  }
+  const recordingConsentResponse = await fetch(`${apiBase}/api/sessions/${sessionId}/audio-recording/consent`, {
+    method: 'POST',
+    headers: { ...authHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ consentVersion: 'gptmd-two-sided-audio-v1' })
+  })
+  const recordingConsent = await recordingConsentResponse.json()
+  if (recordingConsentResponse.status !== 201 || recordingConsent.sessionId !== sessionId ||
+      recordingConsent.consented !== true) {
+    throw new Error('The authenticated learner could not grant explicit two-sided recording consent')
+  }
+  const learnerAudioResponse = await fetch(`${apiBase}/api/sessions/${sessionId}/audio-recording/0/0`, {
+    method: 'PUT',
+    headers: { ...authHeaders, 'content-type': 'audio/webm' },
+    body: learnerAudio
+  })
+  const learnerAudioResult = await learnerAudioResponse.json()
+  if (learnerAudioResponse.status !== 201 || learnerAudioResult.saved !== true ||
+      learnerAudioResult.duplicate !== false) {
+    throw new Error('The authenticated learner audio-upload route did not save its consented synthetic segment')
+  }
+  const patientAudio = Buffer.from('phase2-synthetic-patient-audio-mp3-v1')
+  const patientAudioResult = await sessionArchiveStore.saveAudioSegment(principal, {
+    sessionId,
+    speaker: 'patient',
+    recordingPart: 0,
+    sequence: turn.sequence,
+    turnId: turn.turnId,
+    contentType: 'audio/mpeg',
+    content: patientAudio
+  })
+  if (patientAudioResult !== 'saved') {
+    throw new Error('The consented synthetic patient audio segment was not stored for the accepted turn')
   }
 
   if (await worker.processOnce() !== 2) throw new Error('Event worker did not persist the accepted turn and disclosure events')
@@ -906,7 +1571,7 @@ try {
   }
 
   const auditEvent = {
-    eventId: randomUUID(), sessionId, eventType: 'patient_turn_validation_failure',
+    eventId: randomUUID(), sessionId, eventType: 'patient_turn_provider_usage_missing',
     occurredAt: new Date().toISOString(),
     payload: { turnIdHash: createHash('sha256').update(`failed-${randomUUID()}`).digest('hex'), attemptCount: 2 }
   }
@@ -921,6 +1586,35 @@ try {
       durableAudit.rows[0]?.event_type !== auditEvent.eventType ||
       durableAudit.rows[0]?.attempt_count !== auditEvent.payload.attemptCount) {
     throw new Error('Turn audit metadata did not persist through the Redis worker')
+  }
+
+  const scenarioAuditEvent = {
+    eventId: randomUUID(), sessionId,
+    eventType: 'scenario_generation_provider_usage_missing',
+    occurredAt: new Date().toISOString(),
+    payload: {
+      generationIdHash: createHash('sha256').update(`generation-${randomUUID()}`).digest('hex'),
+      responseIdHash: createHash('sha256').update(`response-${randomUUID()}`).digest('hex'),
+      attemptCount: 1
+    }
+  }
+  await stateStore.appendAuditEvent(scenarioAuditEvent)
+  if (await worker.processOnce() !== 1) {
+    throw new Error('Event worker did not persist the scenario-generation audit event')
+  }
+  const durableScenarioAudit = await testPool.query(
+    `SELECT session_id, generation_id_hash, response_id_hash, event_type,
+            failure_stage, attempt_count
+     FROM session_scenario_generation_audits WHERE audit_id = $1`,
+    [scenarioAuditEvent.eventId]
+  )
+  if (durableScenarioAudit.rows[0]?.session_id !== sessionId ||
+      durableScenarioAudit.rows[0]?.generation_id_hash !== scenarioAuditEvent.payload.generationIdHash ||
+      durableScenarioAudit.rows[0]?.response_id_hash !== scenarioAuditEvent.payload.responseIdHash ||
+      durableScenarioAudit.rows[0]?.event_type !== scenarioAuditEvent.eventType ||
+      durableScenarioAudit.rows[0]?.failure_stage !== null ||
+      durableScenarioAudit.rows[0]?.attempt_count !== scenarioAuditEvent.payload.attemptCount) {
+    throw new Error('Scenario-generation audit metadata did not persist through the Redis worker')
   }
 
   if (await sessionStore.beginAssessment(principal, sessionId) !== 'assessment') {
@@ -1014,14 +1708,26 @@ try {
     eventType: 'terminal', occurredAt: new Date(terminalRecord.occurred_at).toISOString(),
     payload: terminalRecord.payload
   }
-  const expectedRedisExpiry = Math.floor(Date.parse(terminalEnvelope.occurredAt) / 1000) + 20 * 60
+  const expectedRedisExpiryMs = Date.parse(terminalEnvelope.occurredAt) + 20 * 60 * 1000
+  const terminalExpiryOutbox = await testPool.query(
+    `SELECT x.expires_at, x.applied_at, o.occurred_at
+     FROM session_expiry_outbox x
+     JOIN session_outcomes o USING (session_id, terminal_event_id)
+     WHERE x.session_id = $1 AND x.terminal_event_id = $2`,
+    [sessionId, terminalRecord.event_id]
+  )
+  const terminalExpiryRow = terminalExpiryOutbox.rows[0]
+  if (terminalExpiryOutbox.rows.length !== 1 || !terminalExpiryRow?.applied_at ||
+      Date.parse(terminalExpiryRow.expires_at) !== Date.parse(terminalExpiryRow.occurred_at) + 20 * 60 * 1000) {
+    throw new Error('Terminal expiry outbox did not persist and apply the exact terminal-time +20-minute deadline')
+  }
   const terminalRedisKeys = [
     `gptmd:session:${sessionId}`, `gptmd:patient:${patientProfileId}`, `gptmd:retries:${sessionId}`
   ]
   const committedTerminalExpiries = await Promise.all(terminalRedisKeys.map(async (key) =>
-    Number(await redis.sendCommand(['EXPIRETIME', key]))
+    Number(await redis.sendCommand(['PEXPIRETIME', key]))
   ))
-  if (committedTerminalExpiries.some((expiresAt) => expiresAt !== expectedRedisExpiry)) {
+  if (committedTerminalExpiries.some((expiresAt) => expiresAt !== expectedRedisExpiryMs)) {
     throw new Error('Terminal Redis keys do not expire at the exact terminal time +20 minutes')
   }
   await redis.sendCommand(['XADD', streamKey, '*', 'event', JSON.stringify(terminalEnvelope)])
@@ -1104,14 +1810,40 @@ try {
   const archiveDownloadResponse = await fetch(`${apiBase}/api/sessions/${sessionId}/archive/download`, {
     headers: authHeaders
   })
-  const archivedTranscript = await archiveDownloadResponse.text()
+  const archivedZip = Buffer.from(await archiveDownloadResponse.arrayBuffer())
+  const archivedFiles = unzipSync(archivedZip)
+  const archivedTranscript = Buffer.from(archivedFiles['transcript.txt'] ?? []).toString('utf8')
+  const archiveManifestBytes = archivedFiles['manifest.json']
+  const learnerAudioPath = 'audio/learner-part-000.webm'
+  const patientAudioPath = `audio/patient-turn-${String(turn.sequence).padStart(5, '0')}.mp3`
+  const archivedLearnerAudio = archivedFiles[learnerAudioPath]
+  const archivedPatientAudio = archivedFiles[patientAudioPath]
+  let archiveManifest
+  try {
+    archiveManifest = JSON.parse(Buffer.from(archiveManifestBytes ?? []).toString('utf8'))
+  } catch {
+    throw new Error('The authenticated audio archive did not contain a valid JSON manifest')
+  }
+  const manifestRecordings = Array.isArray(archiveManifest?.recordings) ? archiveManifest.recordings : []
+  const learnerRecording = manifestRecordings.find((recording) =>
+    recording.speaker === 'learner' && recording.filename === learnerAudioPath
+  )
+  const patientRecording = manifestRecordings.find((recording) =>
+    recording.speaker === 'patient' && recording.filename === patientAudioPath
+  )
   if (archiveDownloadResponse.status !== 200 ||
       archiveDownloadResponse.headers.get('cache-control') !== 'no-store, private' ||
       archiveDownloadResponse.headers.get('x-content-type-options') !== 'nosniff' ||
-      !archiveDownloadResponse.headers.get('content-disposition')?.includes('.txt') ||
+      archiveDownloadResponse.headers.get('content-type') !== 'application/zip' ||
+      !archiveDownloadResponse.headers.get('content-disposition')?.includes('.zip') ||
       !archivedTranscript.includes('Learner: What is your biggest concern?') ||
-      !archivedTranscript.includes('Patient: I am worried about what is causing the pain.')) {
-    throw new Error('The authenticated archive route did not return the learner-safe transcript with private download headers')
+      !archivedTranscript.includes('Patient: I am worried about what is causing the pain.') ||
+      archiveManifest?.format !== 'gptmd-two-sided-audio-v1' ||
+      !learnerRecording || learnerRecording.contentType !== 'audio/webm' || learnerRecording.chunks !== 1 ||
+      !patientRecording || patientRecording.contentType !== 'audio/mpeg' || patientRecording.chunks !== 1 ||
+      !archivedLearnerAudio || Buffer.compare(Buffer.from(archivedLearnerAudio), learnerAudio) !== 0 ||
+      !archivedPatientAudio || Buffer.compare(Buffer.from(archivedPatientAudio), patientAudio) !== 0) {
+    throw new Error('The authenticated ZIP did not preserve the learner-safe transcript, manifest, and both audio recordings')
   }
   let completedEngagement
   for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -1126,8 +1858,49 @@ try {
         completedEngagement.rows.filter((row) => row.result === result).length !== 1
       ) ||
       Number(completedEngagement.rows.find((row) => row.result === 'completed')?.bytes_downloaded) !==
-        Buffer.byteLength(archivedTranscript, 'utf8')) {
+        archivedZip.byteLength) {
     throw new Error('Pending denial, download authorization, and completed byte-count events were not all persisted')
+  }
+
+  const simulatedExpiry = new Date(Date.now() - 60_000)
+  const simulatedTerminalAt = new Date(simulatedExpiry.getTime() - 72 * 60 * 60 * 1000)
+  await testPool.query(
+    `UPDATE session_archive_artifacts
+     SET terminal_at = $2, expires_at = $3
+     WHERE session_id = $1`,
+    [sessionId, simulatedTerminalAt, simulatedExpiry]
+  )
+  await testPool.query(
+    `UPDATE session_archive_jobs SET download_expires_at = $2 WHERE session_id = $1`,
+    [sessionId, simulatedExpiry]
+  )
+  await testPool.query(
+    `UPDATE session_audio_recording_consents SET expires_at = $2 WHERE session_id = $1`,
+    [sessionId, simulatedExpiry]
+  )
+  const expiredDownloadResponse = await fetch(`${apiBase}/api/sessions/${sessionId}/archive/download`, {
+    headers: authHeaders
+  })
+  if (expiredDownloadResponse.status !== 410) {
+    throw new Error('The API did not deny a new download after the terminal-time +72-hour cutoff')
+  }
+  const expiredEngagement = await testPool.query(
+    `SELECT result FROM download_engagement WHERE session_id = $1 AND result = 'expired'`, [sessionId]
+  )
+  if (expiredEngagement.rows.length !== 1) {
+    throw new Error('The post-expiry download denial was not recorded as an expired engagement')
+  }
+  if (await sessionArchiveWorker.processOnce() !== 0) {
+    throw new Error('The archive maintenance worker unexpectedly built another artifact during expiry pruning')
+  }
+  const prunedContent = await testPool.query(
+    `SELECT
+       (SELECT count(*)::int FROM session_archive_artifacts WHERE session_id = $1) AS artifacts,
+       (SELECT count(*)::int FROM session_audio_segments WHERE session_id = $1) AS audio_segments`,
+    [sessionId]
+  )
+  if (Number(prunedContent.rows[0]?.artifacts) !== 0 || Number(prunedContent.rows[0]?.audio_segments) !== 0) {
+    throw new Error('The archive worker did not prune expired artifact and audio content')
   }
 
   await redis.sendCommand(['DEL', `gptmd:session:${sessionId}`, `gptmd:patient:${patientProfileId}`, `gptmd:retries:${sessionId}`])
@@ -1135,19 +1908,52 @@ try {
   const recovered = await stateStore.read(sessionId)
   if (recovered?.state.status !== 'completed' || recovered.acceptedTurns[0]?.turnId !== turn.turnId ||
       recovered.terminalEvent?.outcome !== 'completed' || recovered.assessment?.assessmentId !== assessmentId ||
-      recovered.acceptedTurns[0]?.patientReportedFacts[0]?.factId !== turn.patientReportedFacts[0].factId ||
-      recovered.acceptedTurns[0]?.disclosedFactIds[0] !== turn.patientReportedFacts[0].factId ||
-      recovered.profile.history[0]?.field !== 'patientConcern' ||
+      recovered.acceptedTurns[0]?.patientReportedFacts.length !== 0 ||
+      recovered.acceptedTurns[0]?.disclosedFactIds[0] !== `seed:${patientProfileId}:patientConcern` ||
+      recovered.profile.history.find((entry) => entry.field === 'patientConcern')?.value !==
+        'I am worried about what is causing the pain.' ||
       recovered.profile.painEpisodes[0]?.patientDescription !== 'pelvic pain') {
     throw new Error('PostgreSQL history did not rebuild the missing Redis state')
   }
   const redisTtl = Number(await redis.sendCommand(['TTL', `gptmd:session:${sessionId}`]))
   if (redisTtl < 1 || redisTtl > 20 * 60) throw new Error('Recovered terminal Redis state has the wrong expiry')
   const recoveredTerminalExpiries = await Promise.all(terminalRedisKeys.map(async (key) =>
-    Number(await redis.sendCommand(['EXPIRETIME', key]))
+    Number(await redis.sendCommand(['PEXPIRETIME', key]))
   ))
-  if (recoveredTerminalExpiries.some((expiresAt) => expiresAt !== expectedRedisExpiry)) {
+  if (recoveredTerminalExpiries.some((expiresAt) => expiresAt !== expectedRedisExpiryMs)) {
     throw new Error('Recovered terminal Redis keys do not share the exact terminal time +20-minute expiry')
+  }
+  const resetTerminalExpiry = await testPool.query(
+    `UPDATE session_expiry_outbox SET applied_at = NULL
+     WHERE session_id = $1 AND terminal_event_id = $2`,
+    [sessionId, terminalRecord.event_id]
+  )
+  if (resetTerminalExpiry.rowCount !== 1 || await worker.processOnce() !== 0) {
+    throw new Error('The PostgreSQL expiry outbox did not replay without a Redis stream event')
+  }
+  const replayedTerminalExpiry = await testPool.query(
+    `SELECT expires_at, applied_at FROM session_expiry_outbox
+     WHERE session_id = $1 AND terminal_event_id = $2`,
+    [sessionId, terminalRecord.event_id]
+  )
+  const replayedExpiryRow = replayedTerminalExpiry.rows[0]
+  const replayedExpiryMs = replayedExpiryRow?.expires_at instanceof Date
+    ? replayedExpiryRow.expires_at.getTime()
+    : Date.parse(replayedExpiryRow?.expires_at)
+  const expectedOutboxExpiryMs = Date.parse(terminalEnvelope.occurredAt) + 20 * 60 * 1000
+  if (replayedTerminalExpiry.rows.length !== 1 || !replayedExpiryRow?.applied_at ||
+      replayedExpiryMs !== expectedOutboxExpiryMs) {
+    throw new Error(
+      `Terminal expiry replay state was invalid (rows=${replayedTerminalExpiry.rows.length}, ` +
+      `applied=${Boolean(replayedExpiryRow?.applied_at)}, ` +
+      `deadline_matches=${replayedExpiryMs === expectedOutboxExpiryMs})`
+    )
+  }
+  const replayedRedisExpiries = await Promise.all(terminalRedisKeys.map(async (key) =>
+    Number(await redis.sendCommand(['PEXPIRETIME', key]))
+  ))
+  if (replayedRedisExpiries.some((expiresAt) => expiresAt !== expectedRedisExpiryMs)) {
+    throw new Error('PostgreSQL outbox replay did not reapply the exact terminal Redis expiry')
   }
 
   const { key, cert } = getE2ECertificate()
@@ -1196,7 +2002,8 @@ try {
   ], {
     env: {
       ...process.env,
-      NUXT_PUBLIC_API_BASE: apiBase,
+      NUXT_PUBLIC_API_BASE: '',
+      GPTMD_E2E_API_PROXY_TARGET: apiBase,
       NUXT_PUBLIC_SUPABASE_URL: supabaseOrigin,
       NUXT_PUBLIC_SUPABASE_KEY: 'phase-two-verification-test-key',
       NODE_EXTRA_CA_CERTS: cert
@@ -1233,10 +2040,36 @@ try {
       browserApiErrors.push(`${response.request().method()} ${url.pathname}: ${response.status()}`)
     }
   })
+  const browserAuthSession = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === '/auth/session', { timeout: 10_000 }
+  )
   await page.goto(`${webOrigin}/`)
   await page.getByRole('heading', { name: 'Your practice space' }).waitFor({ state: 'visible' })
+  const authSessionResponse = await browserAuthSession
+  const authSessionBody = await authSessionResponse.json().catch(() => null)
+  if (authSessionResponse.status() !== 200 || authSessionBody?.user?.email !== 'phase2-browser@example.test') {
+    const pageText = await page.locator('body').innerText().catch(() => '')
+    const runtimeConfig = await page.evaluate(() => ({
+      serverOwnedAuth: window.__NUXT__?.config?.public?.serverOwnedAuth,
+      apiBase: window.__NUXT__?.config?.public?.apiBase,
+      supabaseConfigured: Boolean(window.__NUXT__?.config?.public?.supabaseUrl &&
+        window.__NUXT__?.config?.public?.supabaseKey)
+    })).catch(() => null)
+    throw new Error(`Browser auth bootstrap failed: status=${authSessionResponse.status()} ` +
+      `userEmail=${authSessionBody?.user?.email ?? 'none'} ` +
+      `Supabase requests=${JSON.stringify(supabaseRequests)} ` +
+      `API errors=${JSON.stringify(browserApiErrors)} ` +
+      `runtime=${JSON.stringify(runtimeConfig)} page=${pageText.slice(0, 1200)}`)
+  }
   await page.getByRole('heading', { name: 'phase2-browser@example.test' }).waitFor({ state: 'visible' })
-  await page.getByRole('link', { name: 'Begin Visit' }).first().waitFor({ state: 'visible' })
+  try {
+    await page.getByRole('link', { name: 'Begin Visit' }).first().waitFor({ state: 'visible', timeout: 10_000 })
+  } catch (error) {
+    const pageText = await page.locator('body').innerText().catch(() => '')
+    throw new Error(`Signed-in browser workspace bootstrap failed: ` +
+      `API requests=${JSON.stringify(browserApiRequests)} API errors=${JSON.stringify(browserApiErrors)} ` +
+      `page=${pageText.slice(0, 1600)}`, { cause: error })
+  }
   const sessionCreatedResponse = page.waitForResponse((response) =>
     response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/sessions')
   await page.getByRole('link', { name: 'Begin Visit' }).first().click()
@@ -1254,7 +2087,17 @@ try {
     throw new Error('The signed-in browser did not create its opaque encounter through the real API')
   }
   const preflight = page.getByRole('dialog', { name: 'Before you begin' })
-  await preflight.waitFor({ state: 'visible' })
+  try {
+    await preflight.waitFor({ state: 'visible' })
+  } catch (error) {
+    const pageText = await page.locator('body').innerText().catch(() => '')
+    throw new Error(
+      `Authenticated browser setup did not reach preflight. URL=${page.url()} ` +
+      `API requests=${JSON.stringify(browserApiRequests)} API errors=${JSON.stringify(browserApiErrors)} ` +
+      `Page=${pageText.slice(0, 1600)}`,
+      { cause: error }
+    )
+  }
   await preflight.getByRole('radio', { name: /Transcript/ }).check()
   await preflight.getByRole('checkbox', { name: /use fictional details only/i }).check()
   await preflight.getByRole('button', { name: 'Continue with transcript' }).click()
@@ -1295,7 +2138,11 @@ try {
   await interviewTab.click()
   await page.getByLabel('Your next question').fill('What is your biggest concern?')
   await page.getByRole('button', { name: 'Send question' }).click()
-  await page.getByText('I am worried about what is causing the pain.', { exact: true }).waitFor({ state: 'visible' })
+  const patientConcernReply = 'I am worried about what is causing the pain.'
+  await page.locator('.message-patient').getByText(patientConcernReply, { exact: true }).waitFor({ state: 'visible' })
+  const browserHistoryReview = page.getByTestId('history-review')
+  await browserHistoryReview.locator('summary').click()
+  await browserHistoryReview.getByText(patientConcernReply, { exact: true }).waitFor({ state: 'visible' })
   if (browserApiErrors.length) throw new Error(`Browser encounter API requests failed: ${browserApiErrors.join('; ')}`)
   if (scenarioGenerationCount !== 2 ||
       patientTurnGenerationCounts.get('verification-conversation-2') !== 1) {
@@ -1358,6 +2205,35 @@ try {
     throw new Error('Organization AI-time usage summary did not match persisted tenant provider usage')
   }
 
+  const cancellationPhaseResponse = await fetch(`${apiBase}/api/sessions/${browserSessionId}/assessment-phase`, {
+    method: 'POST', headers: authHeaders
+  })
+  const cancellationPhase = await cancellationPhaseResponse.json()
+  if (cancellationPhaseResponse.status !== 200 || cancellationPhase.phase !== 'assessment' ||
+      await worker.processOnce() !== 1) {
+    throw new Error('The browser-created session could not durably enter assessment before cancellation')
+  }
+  const cancellationDraftFields = {
+    summary: 'Pain has limited daily activities.',
+    differential: '',
+    rationale: '',
+    plan: ''
+  }
+  const cancellationDraftResponse = await fetch(`${apiBase}/api/sessions/${browserSessionId}/assessment-draft`, {
+    method: 'PUT',
+    headers: { ...authHeaders, 'content-type': 'application/json' },
+    body: JSON.stringify({ revision: 1, ...cancellationDraftFields })
+  })
+  const cancellationDraft = await cancellationDraftResponse.json()
+  const cancellationDraftRow = await testPool.query(
+    `SELECT revision, fields FROM app_assessment_drafts WHERE session_id = $1 AND tenant_id = $2 AND subject_id = $3`,
+    [browserSessionId, tenantId, subjectId]
+  )
+  if (cancellationDraftResponse.status !== 200 || cancellationDraft.revision !== 1 ||
+      cancellationDraftRow.rows[0]?.fields?.summary !== cancellationDraftFields.summary) {
+    throw new Error('The browser-created session did not durably save its assessment draft before cancellation')
+  }
+
   const browserCancellationResponse = await fetch(`${apiBase}/api/sessions/${browserSessionId}/cancel`, {
     method: 'POST', headers: authHeaders
   })
@@ -1380,7 +2256,11 @@ try {
     `SELECT s.status, o.outcome, o.final_turn_sequence,
             (SELECT count(*)::int FROM session_events e
              WHERE e.session_id = s.session_id AND e.event_type = 'terminal') AS terminal_events,
-            (SELECT count(*)::int FROM session_archive_jobs j WHERE j.session_id = s.session_id) AS archive_jobs
+            (SELECT count(*)::int FROM session_archive_jobs j WHERE j.session_id = s.session_id) AS archive_jobs,
+            (SELECT count(*)::int FROM app_assessment_drafts d WHERE d.session_id = s.session_id) AS assessment_drafts,
+            (SELECT count(*)::int FROM session_expiry_outbox x
+             WHERE x.session_id = s.session_id AND x.terminal_event_id = o.terminal_event_id
+               AND x.applied_at IS NOT NULL AND x.expires_at = o.occurred_at + interval '20 minutes') AS expiry_rows
      FROM app_sessions s JOIN session_outcomes o USING (session_id)
      WHERE s.session_id = $1`,
     [browserSessionId]
@@ -1389,14 +2269,229 @@ try {
       cancelledSession.rows[0]?.outcome !== 'cancelled' ||
       Number(cancelledSession.rows[0]?.final_turn_sequence) !== 1 ||
       Number(cancelledSession.rows[0]?.terminal_events) !== 1 ||
-      Number(cancelledSession.rows[0]?.archive_jobs) !== 1) {
-    throw new Error('Cancellation did not persist one matching terminal outcome and archive job')
+      Number(cancelledSession.rows[0]?.archive_jobs) !== 1 ||
+      Number(cancelledSession.rows[0]?.assessment_drafts) !== 0 ||
+      Number(cancelledSession.rows[0]?.expiry_rows) !== 1) {
+    throw new Error('Cancellation did not persist one terminal outcome/archive job/expiry reconciliation and remove its assessment draft')
+  }
+
+  const anthropicCreatedResponse = await fetch(`${apiBase}/api/sessions`, {
+    method: 'POST', headers: { ...authHeaders, 'idempotency-key': `verify-anthropic-session-${randomBytes(6).toString('hex')}` }
+  })
+  const anthropicCreated = await anthropicCreatedResponse.json()
+  if (anthropicCreatedResponse.status !== 201 || anthropicCreated.status !== 'initializing') {
+    throw new Error('Could not create the isolated scenario for Anthropic provider-pin verification')
+  }
+  const anthropicSetup = await sessionStore.setupScenario(
+    principal,
+    anthropicCreated.sessionId,
+    `verify-anthropic-${randomBytes(6).toString('hex')}`,
+    async (_versions, _asOf, _seed, recordProviderUsage) => {
+      const usage = {
+        provider: 'anthropic', responseId: `msg-scenario-${randomBytes(6).toString('hex')}`,
+        model: 'claude-haiku-5-5', serviceTier: null,
+        inputTokens: 900, cachedInputTokens: 0, cacheWriteTokens: 0,
+        outputTokens: 300, totalTokens: 1_200, durationMs: 3_420,
+        pricingVersion: 'anthropic-api-pricing-2026-10-17', estimatedCostUsd: '0.000240000000'
+      }
+      await recordProviderUsage(usage)
+      return {
+        profile, conversationId: null, provider: 'anthropic', responseId: usage.responseId,
+        usage, addonTokensUsed: false, abandonedConversationIds: []
+      }
+    }
+  )
+  const anthropicScenarioRow = await testPool.query(
+    `SELECT scenario_provider, provider_conversation_id FROM patient_scenarios WHERE session_id = $1`,
+    [anthropicCreated.sessionId]
+  )
+  const anthropicBinding = await testPool.query(
+    `SELECT scenario_provider, provider_conversation_id FROM session_identity_binding WHERE session_id = $1`,
+    [anthropicCreated.sessionId]
+  )
+  const anthropicLive = await stateStore.read(anthropicCreated.sessionId)
+  if (anthropicSetup.status !== 'ready' ||
+      anthropicScenarioRow.rows[0]?.scenario_provider !== 'anthropic' ||
+      anthropicScenarioRow.rows[0]?.provider_conversation_id !== null ||
+      anthropicBinding.rows[0]?.scenario_provider !== 'anthropic' ||
+      anthropicBinding.rows[0]?.provider_conversation_id !== null ||
+      anthropicLive?.provider !== 'anthropic' || anthropicLive.conversationId !== null) {
+    throw new Error(`Anthropic scenario provider pin mismatch: ${JSON.stringify({
+      setupState: anthropicSetup.status,
+      scenarioProvider: anthropicScenarioRow.rows[0]?.scenario_provider ?? null,
+      scenarioConversationIsNull: anthropicScenarioRow.rows[0]?.provider_conversation_id === null,
+      identityProvider: anthropicBinding.rows[0]?.scenario_provider ?? null,
+      identityConversationIsNull: anthropicBinding.rows[0]?.provider_conversation_id === null,
+      redisProvider: anthropicLive?.provider ?? null,
+      redisConversationIsNull: anthropicLive?.conversationId === null
+    })}`)
+  }
+  const anthropicTurnId = `turn-anthropic-${randomBytes(6).toString('hex')}`
+  const anthropicTurn = await sessionStore.submitPatientTurn(
+    principal,
+    anthropicCreated.sessionId,
+    anthropicTurnId,
+    'What is your biggest concern?',
+    async (context) => {
+      if (context.provider !== 'anthropic' || context.conversationId !== null) {
+        throw new Error('The first turn did not inherit its scenario provider pin')
+      }
+      const usage = {
+        provider: 'anthropic', responseId: `msg-turn-${randomBytes(6).toString('hex')}`,
+        model: 'claude-haiku-5-5', serviceTier: null,
+        inputTokens: 120, cachedInputTokens: 0, cacheWriteTokens: 0,
+        outputTokens: 30, totalTokens: 150, durationMs: 842,
+        pricingVersion: 'anthropic-api-pricing-2026-10-17', estimatedCostUsd: '0.000027000000'
+      }
+      return {
+        responseId: usage.responseId,
+        provider: 'anthropic',
+        providerUsage: usage,
+        output: {
+          patientResponse: 'I am worried about what is causing the pain.',
+          proposedFacts: [],
+          historyCoverage: ['patientConcern'], disclosedHistoryFields: ['patientConcern'],
+          painHistoryCoverage: [], painDisclosures: [], proposedPainFacts: []
+        }
+      }
+    }
+  )
+  const anthropicLiveAfterTurn = await stateStore.read(anthropicCreated.sessionId)
+  if (anthropicTurn.status !== 'accepted' ||
+      anthropicTurn.patientResponse !== 'I am worried about what is causing the pain.' ||
+      anthropicLiveAfterTurn?.acceptedTurns[0]?.provider !== 'anthropic') {
+    throw new Error('The first turn of an Anthropic-generated scenario was not pinned to Anthropic')
+  }
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (await worker.processOnce() === 0) break
+  }
+  const anthropicUsageRows = await testPool.query(
+    `SELECT operation, provider FROM provider_usage WHERE session_id = $1 ORDER BY occurred_at, provider_response_id`,
+    [anthropicCreated.sessionId]
+  )
+  if (anthropicUsageRows.rows.length !== 2 ||
+      anthropicUsageRows.rows.some((row) => row.provider !== 'anthropic') ||
+      !anthropicUsageRows.rows.some((row) => row.operation === 'scenario_generation') ||
+      !anthropicUsageRows.rows.some((row) => row.operation === 'patient_turn')) {
+    throw new Error('Anthropic scenario and first-turn usage were not persisted with explicit provider attribution')
+  }
+
+  const handoffProbeCount = 60
+  const handoffProbeGrantId = `verify-handoff-addon-${randomBytes(6).toString('hex')}`
+  const handoffProbeGrantTime = new Date()
+  await testPool.query(
+    `INSERT INTO gptmd_token_entitlement_grants (
+       grant_id, account_scope, subject_id, bucket_kind, source_kind, source_reference,
+       granted_tokens, granted_at, valid_from, renewal_at, expires_at, granted_by
+     ) VALUES ($1, 'consumer', $2, 'addon', 'verified_purchase', $3,
+               100000, $4::timestamptz, $4::timestamptz, NULL,
+               $4::timestamptz + interval '365 days', 'phase2-system-admin')`,
+    [handoffProbeGrantId, subjectId, `verify-handoff-purchase-${handoffProbeGrantId}`, handoffProbeGrantTime]
+  )
+  const handoffProbeCreateKey = `verify-handoff-probe-${randomBytes(6).toString('hex')}`
+  const handoffProbeCreatedResponse = await fetch(`${apiBase}/api/sessions`, {
+    method: 'POST', headers: { ...authHeaders, 'idempotency-key': handoffProbeCreateKey }
+  })
+  const handoffProbeCreated = await handoffProbeCreatedResponse.json()
+  if (handoffProbeCreatedResponse.status !== 201 ||
+      typeof handoffProbeCreated.sessionId !== 'string') {
+    throw new Error('Could not create the isolated authenticated session for handoff measurement')
+  }
+  const handoffProbeSetupResponse = await fetch(
+    `${apiBase}/api/sessions/${handoffProbeCreated.sessionId}/setup`,
+    { method: 'POST', headers: { ...authHeaders, 'idempotency-key': `setup-${handoffProbeCreateKey}` } }
+  )
+  const handoffProbeSetup = await handoffProbeSetupResponse.json()
+  if (handoffProbeSetupResponse.status !== 200 || handoffProbeSetup.status !== 'ready') {
+    throw new Error('The isolated handoff-measurement session did not become ready')
+  }
+  const handoffProbeIdentity = await testPool.query(
+    `SELECT patient_profile_id FROM app_sessions WHERE session_id = $1`,
+    [handoffProbeCreated.sessionId]
+  )
+  benchmarkPatientProfileId = handoffProbeIdentity.rows[0]?.patient_profile_id ?? null
+  if (typeof benchmarkPatientProfileId !== 'string') {
+    throw new Error('The isolated handoff-measurement session has no patient identity binding')
+  }
+
+  sessionCommitMetrics.flush()
+  const handoffSamplesBefore = runtimeMetricSamples.filter(
+    (sample) => sample.operation === 'audit_event_enqueue'
+  ).length
+  const handoffProbeStartedAt = runtimeMetricSamples.length
+  for (let index = 0; index < handoffProbeCount; index += 1) {
+    const turnId = `handoff-probe-${String(index + 1).padStart(3, '0')}-${randomBytes(4).toString('hex')}`
+    const response = await fetch(`${apiBase}/api/sessions/${handoffProbeCreated.sessionId}/turns`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        turnId,
+        text: `Synthetic performance probe ${String(index + 1).padStart(3, '0')}`,
+        modality: 'typed'
+      })
+    })
+    const result = await response.json()
+    if (response.status !== 200 || result.turnId !== turnId) {
+      throw new Error(`Authenticated handoff-measurement turn ${index + 1} failed with HTTP ${response.status}`)
+    }
+  }
+  const handoffDeadline = Date.now() + 10_000
+  while (runtimeMetricSamples.filter(
+    (sample) => sample.operation === 'audit_event_enqueue'
+  ).length - handoffSamplesBefore < handoffProbeCount && Date.now() < handoffDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  const handoffProbeSamples = runtimeMetricSamples.slice(handoffProbeStartedAt)
+  const summarizeRuntimeMetric = (operation) => {
+    const values = handoffProbeSamples
+      .filter((sample) => sample.operation === operation)
+      .map((sample) => sample.elapsedMs)
+      .sort((left, right) => left - right)
+    const percentile = (rank) => values[Math.max(0, Math.ceil(values.length * rank) - 1)] ?? null
+    return {
+      sampleCount: values.length,
+      atOrAbove5Ms: values.filter((value) => value >= 5).length,
+      p50Ms: percentile(0.5),
+      p95Ms: percentile(0.95),
+      maxMs: values.at(-1) ?? null
+    }
+  }
+  const handoffProbeMetrics = {
+    turns: handoffProbeCount,
+    redisStateEventCommit: summarizeRuntimeMetric('turn'),
+    asynchronousAuditStreamAppend: summarizeRuntimeMetric('audit_event_enqueue')
+  }
+  if (handoffProbeMetrics.redisStateEventCommit.sampleCount !== handoffProbeCount ||
+      handoffProbeMetrics.asynchronousAuditStreamAppend.sampleCount !== handoffProbeCount) {
+    throw new Error(`The API did not report all handoff-measurement samples: ${JSON.stringify(handoffProbeMetrics)}`)
+  }
+  let drainedHandoffProbeEvents = 0
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const processed = await worker.processOnce()
+    drainedHandoffProbeEvents += processed
+    if (processed === 0) break
+  }
+  const durableHandoffProbe = await testPool.query(
+    `SELECT
+       (SELECT count(*)::int FROM session_events WHERE session_id = $1) AS turn_events,
+       (SELECT count(*)::int FROM session_turn_audits
+        WHERE session_id = $1 AND event_type = 'patient_turn_provider_usage_missing') AS audit_events`,
+    [handoffProbeCreated.sessionId]
+  )
+  if (durableHandoffProbe.rows[0]?.turn_events !== handoffProbeCount ||
+      durableHandoffProbe.rows[0]?.audit_events !== handoffProbeCount) {
+    throw new Error(`The handoff workload did not persist every turn and async audit event: ${JSON.stringify({
+      turnEvents: durableHandoffProbe.rows[0]?.turn_events,
+      auditEvents: durableHandoffProbe.rows[0]?.audit_events,
+      drainedEvents: drainedHandoffProbeEvents,
+      metrics: handoffProbeMetrics
+    })}`)
   }
 
   process.stdout.write(JSON.stringify({
     isolatedRedisDatabase,
     redisAppendFsync: 'everysec',
-    setup: 'real Express routes authorized a learner, created PostgreSQL session IDs, generated one deterministic fictional case, returned only learner-safe fields, stored and idempotently verified the complete session identity binding, and reused the committed scenario on same-key retry',
+    setup: 'real Express routes authorized a learner, concurrent same-key creation requests reused one PostgreSQL session, concurrent same-key setup requests returned one generated deterministic fictional case without duplicate generation, returned only learner-safe fields, stored and idempotently verified the complete session identity binding, and reused the committed scenario on a later same-key retry',
     sessionResume: 'owner-scoped current-encounter lookup resumed the same ready session and rebuilt the same Redis identity from PostgreSQL after deleting Redis session, profile, retry, and owner-index keys',
     turnRetry: 'saved reply returned; accepted turn and disclosure events emitted atomically',
     transcript: 'ordered learner/patient utterances and append-only voice repair projected with time, phase, modality, and stable IDs; same-ID retries are idempotent and conflicting retries are rejected',
@@ -1406,12 +2501,19 @@ try {
     tokenBuckets: `provider reservations consumed included tokens first then add-on tokens, reconciling ${actualUsedTokens} actual tokens across both balances; the learner-scoped API returned both buckets`,
     organizationAllocations: 'active corporate settings issued a group grant; increases and unused-token reductions reconciled append-only, over-consumption reductions rolled back, and account refresh issued one idempotent next-period grant with 45-day carryover',
     addonSpendNotice: 'actual scenario-setup and patient-turn debit exposed the one-time notice; learner acknowledgment persisted and remained dismissed after owner-scoped encounter restore',
-    turnFailureAudit: 'identifier-only failure metadata persisted through Redis and the PostgreSQL worker',
+    turnFailureAudit: 'patient-turn missing-provider-usage audit persisted with identifier-only metadata through Redis and the PostgreSQL worker',
+    scenarioGenerationAudit: 'scenario-generation provider failures and missing usage use identifier-only audit metadata; missing-usage metadata persisted through Redis and the PostgreSQL worker',
     assessmentOutcome: 'confirmed phase, unscored submission, and terminal events persisted in order',
     archiveJob: 'one pending archive job was committed with the terminal outcome and remained unique on event replay',
-    sessionArchive: 'real Express denied a premature download, the worker built a learner/patient-only 72-hour transcript, and the authenticated download persisted denial, authorization, and completion byte counts',
-    terminalRedisExpiry: `terminal commit and PostgreSQL recovery both set session, patient, and retry keys to ${expectedRedisExpiry} (terminal event +20 minutes)`,
-    browserCancellation: 'authenticated browser-created session cancellation persisted through Express, Redis, and PostgreSQL; repeat returned cancelled without duplicating terminal event or archive job',
+    sessionArchive: 'real Express consent and learner-upload routes plus stored synthetic patient audio produced a two-sided ZIP with verified transcript, manifest, exact recording bytes, 72-hour expiry metadata, and download byte counts',
+    archiveMaintenance: 'after simulated terminal-time +72-hour expiry, new download was denied and recorded; the background archive worker pruned the expired ZIP and both synthetic audio segments while retaining the durable session record',
+    terminalRedisExpiry: `terminal commit and PostgreSQL recovery both set session, patient, and retry keys to ${expectedRedisExpiryMs} (terminal event +20 minutes)`,
+    terminalExpiryOutbox: 'terminal outcomes insert the exact +20-minute deadline transactionally; Redis reconciliation is applied before event acknowledgement and replayed successfully from PostgreSQL with the stream event absent',
+    browserCancellation: 'authenticated browser-created session saved an assessment draft, cancellation persisted through Express, Redis, and PostgreSQL and removed the draft in the terminal transaction; repeat returned cancelled without duplicating terminal event or archive job',
+    scenarioProviderFailover: 'a disposable Anthropic-generated session persisted a nullable OpenAI conversation reference, passed PostgreSQL identity verification, pinned its first patient turn to Anthropic, and recorded both usage events with explicit provider labels',
+    sessionWorkloadMetrics: handoffProbeMetrics,
+    sessionWorkloadPersistence: `all ${handoffProbeCount} authenticated synthetic turns and identifier-only usage-missing audit events were persisted through the isolated PostgreSQL/Redis worker (${drainedHandoffProbeEvents} total events drained)`,
+    scaleOutProcessAcceptance: 'two API OS processes shared isolated PostgreSQL and Redis behind a loopback round-robin ingress; authenticated requests switched processes, same-key session creation remained idempotent after restart, and a saturated setup returned 503 without provider I/O',
     assessmentDraft: 'partial assessment fields survive owner-scoped restore; monotonically increasing revisions reject late stale saves',
     realtimeAudioUsage: 'migration 023 applied to the disposable database; provider-event duration stored once despite duplicate delivery and observer interruption persisted without storing transcript text',
     missingStateRecovery: 'rebuilt accepted patient fact, disclosure, assessment, and terminal event from PostgreSQL while preserving the immutable seeded profile',
@@ -1420,6 +2522,19 @@ try {
   }, null, 2) + '\n')
 } finally {
   if (browser) await browser.close()
+  if (scaleOutIngressServer) {
+    await new Promise((resolve, reject) => scaleOutIngressServer.close((error) => error ? reject(error) : resolve()))
+  }
+  if (apiProcessReplica && apiProcessReplica.exitCode === null) {
+    const childExit = once(apiProcessReplica, 'exit')
+    apiProcessReplica.kill('SIGTERM')
+    const killTimer = setTimeout(() => apiProcessReplica.kill('SIGKILL'), 5_000)
+    await childExit
+    clearTimeout(killTimer)
+  }
+  if (openAiMockServer) {
+    await new Promise((resolve, reject) => openAiMockServer.close((error) => error ? reject(error) : resolve()))
+  }
   if (browserServer && browserServer.exitCode === null) {
     browserServer.kill('SIGTERM')
     const killTimer = setTimeout(() => browserServer.kill('SIGKILL'), 3_000)
@@ -1435,7 +2550,12 @@ try {
   if (apiServer) {
     await new Promise((resolve, reject) => apiServer.close((error) => error ? reject(error) : resolve()))
   }
-  const sessionIdsToClean = [sessionId, browserSessionId].filter((id) => typeof id === 'string')
+  if (apiReplicaServer) {
+    await new Promise((resolve, reject) => apiReplicaServer.close((error) => error ? reject(error) : resolve()))
+  }
+  if (apiReplicaRedis?.isOpen) await apiReplicaRedis.quit()
+  await apiReplicaPool?.end()
+  const sessionIdsToClean = [sessionId, browserSessionId, scaleOutSessionId].filter((id) => typeof id === 'string')
   if (sessionIdsToClean.length) {
     const streamRows = await redis.sendCommand(['XRANGE', streamKey, '-', '+'])
     const matchingIds = Array.isArray(streamRows)
@@ -1463,6 +2583,15 @@ try {
     rateLimitKeys.push(hashRateLimitKey('identity', `${tenantId}\0${subjectId}`))
   }
   await redis.sendCommand(['DEL', ...rateLimitKeys])
+  // This verifier selected a non-default logical database only after confirming
+  // that it was empty. Clear the whole isolated database so auxiliary sessions
+  // created by browser/API checks cannot survive the run.
+  await redis.sendCommand(['FLUSHDB'])
+  const remainingRedisKeys = Number(await redis.sendCommand(['DBSIZE']))
+  if (remainingRedisKeys !== 0) {
+    console.error(`[phase2-verify] Isolated Redis database still contains ${remainingRedisKeys} keys after cleanup.`)
+    process.exitCode = 1
+  }
   await testPool?.end()
   await adminPool.query(`DROP DATABASE IF EXISTS "${temporaryDatabase}"`)
   await adminPool.end()

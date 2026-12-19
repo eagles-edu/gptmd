@@ -106,6 +106,13 @@ test('learner can download an available session archive from Account', async ({ 
       errorCode: null
     }] })
   }))
+  await page.route('**/api/account/practice-metrics', async (route) => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({ activity: {
+      totalSessions: 3, completedSessions: 2, cancelledSessions: 1,
+      failedSessions: 0, inProgressSessions: 0, lastActivityAt: '2026-10-15T10:00:00.000Z'
+    } })
+  }))
   await page.route('**/api/account/usage', async (route) => route.fulfill({
     status: 200,
     contentType: 'application/json',
@@ -152,15 +159,14 @@ test('learner can download an available session archive from Account', async ({ 
     await route.fulfill({
       status: 200,
       contentType: 'text/plain; charset=utf-8',
-      headers: { 'content-disposition': 'attachment; filename="gptmd-transcript-test.txt"' },
       body: 'GPTMD simulated encounter transcript\nLearner: hello\nPatient: hello\n'
     })
   })
   await page.context().addCookies([{
-    name: 'sb-localhost-auth-token', value: makeAuthCookie(), url: appOrigin, sameSite: 'Lax'
+    name: 'sb-localhost-auth-token', value: makeAuthCookie(), url: appOrigin, httpOnly: true, sameSite: 'Lax'
   }])
 
-  const identityResolved = page.waitForResponse((response) => response.url().includes('/auth/v1/user'))
+  const identityResolved = page.waitForResponse((response) => response.url().endsWith('/auth/session'))
   const membershipsResolved = page.waitForResponse((response) => response.url().includes('/api/account/tenants'))
   await page.goto('/')
   await Promise.all([identityResolved, membershipsResolved])
@@ -168,6 +174,9 @@ test('learner can download an available session archive from Account', async ({ 
   await expect(navigation.getByRole('link', { name: 'Begin Visit' })).toBeVisible()
   await navigation.getByRole('link', { name: 'Account' }).click()
   await expect(page.getByRole('heading', { name: 'Downloads' })).toBeVisible()
+  await expect(page.getByText('3 practice visits')).toBeVisible()
+  await expect(page.getByText('2 completed · 1 cancelled · 0 setup failures · 0 in progress')).toBeVisible()
+  await expect(page.getByText('Session activity only. No performance score is calculated or shown.')).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Usage ledger' })).toBeVisible()
   await expect(page.getByRole('row', { name: /session-.*Patient response.*openai.*120/ })).toBeVisible()
   await expect(page.getByText('12,345 provider tokens this UTC month')).toBeVisible()
@@ -188,21 +197,12 @@ test('learner can download an available session archive from Account', async ({ 
   await page.getByRole('button', { name: 'Download archive' }).click()
   expect((await download).suggestedFilename()).toBe(`gptmd-session-${sessionId.slice(0, 8)}.txt`)
   await expect(page.getByRole('status').filter({ hasText: 'Session archive download started.' })).toBeVisible()
-  expect(downloadHeaders.authorization).toMatch(/^Bearer /)
+  expect(downloadHeaders.authorization).toBeUndefined()
+  expect(downloadHeaders['x-gptmd-csrf']).toMatch(/^[A-Za-z0-9_-]{43}$/)
   expect(downloadHeaders['x-gptmd-tenant-id']).toBe('tenant-one')
 })
 
 test('login navigates to Supabase to start Google OAuth', async ({ page }) => {
-  let authorizationUrl = ''
-  await page.route('**/auth/v1/authorize**', async (route) => {
-    authorizationUrl = route.request().url()
-    await route.fulfill({
-      status: 200,
-      contentType: 'text/html',
-      body: '<title>Supabase OAuth endpoint reached</title>'
-    })
-  })
-
   await page.goto('/login', { waitUntil: 'domcontentloaded' })
 
   await expect(page.getByRole('heading', { name: 'Sign in to continue' })).toBeVisible()
@@ -213,6 +213,7 @@ test('login navigates to Supabase to start Google OAuth', async ({ page }) => {
 
   await expect(page).toHaveURL(/\/auth\/v1\/authorize\?/)
   await expect(page).toHaveTitle('Supabase OAuth endpoint reached')
+  const authorizationUrl = page.url()
   expect(authorizationUrl).toContain('/auth/v1/authorize?')
   expect(new URL(authorizationUrl).searchParams.get('provider')).toBe('google')
   expect(new URL(authorizationUrl).searchParams.get('redirect_to')).toBe(`${appOrigin}/confirm`)
@@ -222,6 +223,7 @@ test('signed-in account workspace context carries through the home into Begin Vi
   const pageErrors: string[] = []
   const consoleErrors: string[] = []
   let sessionTenantId = ''
+  let accountRequestHeaders: Record<string, string> = {}
   page.on('pageerror', (error) => pageErrors.push(error.message))
   page.on('console', (message) => {
     if (message.type() === 'error') consoleErrors.push(message.text())
@@ -239,16 +241,20 @@ test('signed-in account workspace context carries through the home into Begin Vi
       created_at: '2026-01-01T00:00:00.000Z'
     })
   }))
-  await page.route('**/api/account/tenants', async (route) => route.fulfill({
+  await page.route('**/api/account/tenants', async (route) => {
+    accountRequestHeaders = route.request().headers()
+    await route.fulfill({
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify({ memberships: [
-      { tenantId: 'tenant-one', role: 'learner', sessionsEnabled: true, responsesEnabled: true, audioTranscriptionAvailable: true },
-      { tenantId: 'tenant-two', role: 'customer_admin', sessionsEnabled: true, responsesEnabled: true, audioTranscriptionAvailable: true },
+      { tenantId: 'gptmd-learner-test-scsstx', role: 'learner', sessionsEnabled: true, responsesEnabled: true, audioTranscriptionAvailable: true },
+      { tenantId: 'tenant-two', role: 'customer_admin', sessionsEnabled: true, responsesEnabled: true, audioTranscriptionAvailable: true,
+        branding: { displayName: 'VinMed Hospital', logoPath: '/assets/images/vinmed-logo.svg' } },
       { tenantId: 'tenant-three', role: 'learner', sessionsEnabled: true, responsesEnabled: false, audioTranscriptionAvailable: false },
-      { tenantId: 'tenant-four', role: 'learner', sessionsEnabled: true, responsesEnabled: true, audioTranscriptionAvailable: false }
+      { tenantId: '550e8400-e29b-41d4-a716-446655440000', role: 'learner', sessionsEnabled: true, responsesEnabled: true, audioTranscriptionAvailable: false }
     ] })
-  }))
+    })
+  })
   await page.route('**/api/account/archives', async (route) => route.fulfill({
     status: 200,
     contentType: 'application/json',
@@ -260,6 +266,13 @@ test('signed-in account workspace context carries through the home into Begin Vi
       periodStart: '2026-10-01T00:00:00.000Z', periodEnd: '2026-11-01T00:00:00.000Z',
       usage: { totalTokens: '0', responseCount: 0 }
     })
+  }))
+  await page.route('**/api/account/practice-metrics', async (route) => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({ activity: {
+      totalSessions: 0, completedSessions: 0, cancelledSessions: 0,
+      failedSessions: 0, inProgressSessions: 0, lastActivityAt: null
+    } })
   }))
   await page.route('**/api/account/usage-ledger', async (route) => route.fulfill({
     status: 200, contentType: 'application/json',
@@ -356,22 +369,31 @@ test('signed-in account workspace context carries through the home into Begin Vi
     name: 'sb-localhost-auth-token',
     value: makeAuthCookie(),
     url: appOrigin,
+    httpOnly: true,
     sameSite: 'Lax'
   }])
 
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto('/')
   await expect(page.getByRole('heading', { name: 'learner@example.test' })).toBeVisible()
+  const renderedHtml = await page.content()
+  expect(renderedHtml).not.toContain('home-test-refresh-token')
+  expect(await page.evaluate(() => document.cookie)).not.toContain('sb-localhost-auth-token')
+  const authCookies = await page.context().cookies(appOrigin)
+  expect(authCookies.find((cookie) => cookie.name === '__Host-gptmd_session')?.httpOnly).toBe(true)
+  expect(authCookies.find((cookie) => cookie.name === '__Host-gptmd_csrf')?.httpOnly).toBe(false)
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Account' }).click()
   await expect(page.getByText('Signed in as learner@example.test')).toBeVisible()
+  expect(accountRequestHeaders.authorization).toBeUndefined()
+  expect(accountRequestHeaders['x-gptmd-csrf']).toMatch(/^[A-Za-z0-9_-]{43}$/)
   const accountWorkspace = page.getByRole('combobox', { name: 'GPTpatient workspace' })
   await expect(accountWorkspace).toBeVisible()
   await expect(accountWorkspace.locator('option')).toHaveCount(5)
   expect(await accountWorkspace.locator('option').evaluateAll((options) =>
     options.map((option) => option.textContent?.trim())
   )).toEqual([
-    'Choose a workspace', 'Workspace 1 (Learner)', 'Workspace 2 (Customer administrator)',
-    'Workspace 3 (Learner)', 'Workspace 4 (Learner)'
+    'Choose a workspace', 'GPTMD Learner Test Scsstx (Learner)', 'VinMed Hospital (Customer administrator)',
+    'Tenant Three (Learner)', 'Workspace 4 (Learner)'
   ])
   await accountWorkspace.selectOption('tenant-two')
   await expect(page.getByText('Your role in this workspace: Customer administrator. Visit setup is available to learners only.')).toBeVisible()
@@ -392,7 +414,7 @@ test('signed-in account workspace context carries through the home into Begin Vi
   await page.getByLabel('Practice workspace').selectOption('tenant-three')
   await expect(page.locator('.welcome-panel').getByRole('button', { name: 'Visit access unavailable' })).toBeDisabled()
   await expect(page.locator('.welcome-panel').getByRole('link', { name: 'Begin Visit' })).toHaveCount(0)
-  await page.getByLabel('Practice workspace').selectOption('tenant-one')
+  await page.getByLabel('Practice workspace').selectOption('gptmd-learner-test-scsstx')
   await expect(page.locator('.welcome-panel').getByRole('link', { name: 'Begin Visit' })).toBeEnabled()
   await expect(mainNavigation.getByRole('link', { name: 'Begin Visit' })).toBeVisible()
   await page.screenshot({ path: '/tmp/gptmd-signed-in-home-desktop.png', fullPage: false })
@@ -413,11 +435,11 @@ test('signed-in account workspace context carries through the home into Begin Vi
   await expect(page.getByRole('button', { name: 'Enter Room' })).toBeEnabled()
   await page.getByRole('button', { name: 'Enter Room' }).click()
   await expect(page.locator('.status-row [role="status"]')).toContainText(/green light.*your turn/i)
-  expect(sessionTenantId).toBe('tenant-one')
+  expect(sessionTenantId).toBe('gptmd-learner-test-scsstx')
 
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Home' }).click()
-  await page.getByLabel('Practice workspace').selectOption('tenant-four')
+  await page.getByLabel('Practice workspace').selectOption('550e8400-e29b-41d4-a716-446655440000')
   await page.locator('.welcome-panel').getByRole('link', { name: 'Begin Visit' }).click()
   const transcriptOnlyPreflight = page.getByRole('dialog', { name: 'Before you begin' })
   await expect(transcriptOnlyPreflight.locator('input[name="interaction-mode"][value="transcript"]')).toBeChecked()
@@ -662,7 +684,7 @@ test('customer administrator can change workspace entitlements with bounded cont
     options.map((option) => option.textContent?.trim())
   )).toEqual([
     'Choose a workspace',
-    'Workspace 1 (Customer administrator)', 'Workspace 2 (Learner)'
+    'GPTMD Entitlement Test Scsstx (Customer administrator)', 'GPTMD Learner Test Scsstx (Learner)'
   ])
   await expect(accountWorkspace.locator('option').first()).toBeDisabled()
   expect(await accountWorkspace.locator('option').first().evaluate((option) =>
@@ -699,6 +721,7 @@ test('customer administrator can change workspace entitlements with bounded cont
   await expect(completionPopup.getByText('learner-subject')).toBeVisible()
   await expect(completionPopup.getByText('15.5 minutes')).toBeVisible()
   await expect(completionPopup.getByText(/No CEU credit is awarded or represented/)).toBeVisible()
+  await completionPopup.close()
   await expect(page.getByText(/Minute values are estimates/)).toBeVisible()
   await page.getByRole('button', { name: 'Add group' }).click()
   await page.getByLabel('Group code').fill('gptnursing')

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import nuxtConfig from '../../nuxt.config'
 
 const vuetifyConfig = nuxtConfig.vuetify === false ? undefined : nuxtConfig.vuetify
+const supabaseConfig = nuxtConfig.supabase === false ? undefined : nuxtConfig.supabase
 
 describe('Nuxt diagnostic prevention config', () => {
   it('disables the Nuxt DevTools Vite plugin that emits ignored-hook warnings', () => {
@@ -40,20 +41,26 @@ describe('Nuxt diagnostic prevention config', () => {
       .toBe('gptmd-vuetify-theme')
   })
 
-  it('uses SSR cookies for Supabase and leaves public routes accessible', () => {
+  it('keeps the local browser Supabase flow for development and leaves public routes accessible', () => {
     expect(nuxtConfig.supabase).toMatchObject({ redirect: false, useSsrCookies: true })
+    expect(supabaseConfig?.cookieOptions).toMatchObject({ httpOnly: false })
     expect(nuxtConfig.routeRules?.['/account']).toBeUndefined()
   })
 
-  it('marks Supabase cookies secure in production without requiring NODE_ENV in .env', async () => {
+  it('uses server-owned HttpOnly Supabase cookies in production without requiring NODE_ENV in .env', async () => {
     const previousNodeEnv = process.env.NODE_ENV
     process.env.NODE_ENV = 'production'
     vi.resetModules()
 
     try {
       const { default: productionConfig } = await import('../../nuxt.config')
-      expect(productionConfig.supabase).toMatchObject({
-        cookieOptions: { secure: true }
+      const productionSupabaseConfig = productionConfig.supabase === false ? undefined : productionConfig.supabase
+      expect(productionSupabaseConfig).toMatchObject({
+        useSsrCookies: false,
+        cookieOptions: { secure: true, httpOnly: true }
+      })
+      expect(productionConfig).toMatchObject({
+        runtimeConfig: { public: { serverOwnedAuth: true } }
       })
     } finally {
       if (previousNodeEnv === undefined) delete process.env.NODE_ENV

@@ -32,7 +32,7 @@ export default defineConfig({
     }
   ],
   webServer: {
-    command: `env -u NO_COLOR NUXT_PUBLIC_SUPABASE_URL=${appOrigin} NUXT_PUBLIC_SUPABASE_KEY=test-publishable-key node scripts/playwright-https-server.mjs ${httpsPort} ${appPort}`,
+    command: `env -u NO_COLOR NUXT_PUBLIC_API_BASE='' NUXT_PUBLIC_SUPABASE_URL=${appOrigin} NUXT_PUBLIC_SUPABASE_KEY=test-publishable-key NUXT_API_INTERNAL_BASE=${appOrigin} node scripts/playwright-https-server.mjs ${httpsPort} ${appPort}`,
     reuseExistingServer: false,
     ignoreHTTPSErrors: true,
     url: appOrigin

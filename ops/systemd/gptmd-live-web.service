@@ -11,6 +11,7 @@ WorkingDirectory=/home/obgyn.eaglesvn.club/gptmd/current/web
 EnvironmentFile=/home/eaglesvn/.config/gptmd-live/web.env
 Environment=NITRO_HOST=127.0.0.1
 Environment=NITRO_PORT=3100
+Environment=NUXT_API_INTERNAL_BASE=http://127.0.0.1:4100
 ExecStart=/usr/bin/node /home/obgyn.eaglesvn.club/gptmd/current/web/server/index.mjs
 Restart=on-failure
 RestartSec=3

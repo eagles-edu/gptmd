@@ -1,10 +1,11 @@
 import { z } from 'zod'
 import {
-  PATIENT_SCENARIO_SCHEMA_VERSION,
+  PatientScenarioSchemaVersionSchema,
   PATIENT_HISTORY_FIELDS,
   PAIN_EPISODE_FIELDS,
   MAX_PAIN_EPISODES,
   MAX_PAIN_HISTORY_REFS,
+  patientScenarioProfileSchemaForVersion,
   PatientScenarioProfileSchema
 } from './patient-profile.ts'
 import { LearnerPatientProfileSchema } from './patient-setup.ts'
@@ -16,7 +17,7 @@ export const PATIENT_TURN_SCHEMA_VERSION = 4 as const
 export const SessionVersionPinsSchema = z.object({
   promptVersion: z.string().trim().min(1).max(100),
   modelVersion: z.string().trim().min(1).max(200),
-  schemaVersion: z.literal(PATIENT_SCENARIO_SCHEMA_VERSION),
+  schemaVersion: PatientScenarioSchemaVersionSchema,
   policyVersion: z.string().trim().min(1).max(100)
 }).strict()
 export type SessionVersionPins = z.infer<typeof SessionVersionPinsSchema>
@@ -41,11 +42,20 @@ const PatientReportedValueSchema = z.union([
 /** Immutable, app-owned snapshot of the validated patient canon for one visit. */
 export const ImmutablePatientScenarioSchema = z.object({
   scenarioId: OpaqueIdSchema,
-  schemaVersion: z.literal(PATIENT_SCENARIO_SCHEMA_VERSION),
+  schemaVersion: PatientScenarioSchemaVersionSchema,
   createdAt: UtcTimestampSchema,
   profileDigest: z.string().regex(/^[a-f0-9]{64}$/),
   profile: PatientScenarioProfileSchema
-}).strict()
+}).strict().superRefine((scenario, context) => {
+  const compatibleProfile = patientScenarioProfileSchemaForVersion(scenario.schemaVersion).safeParse(scenario.profile)
+  if (!compatibleProfile.success) {
+    context.addIssue({
+      code: 'custom',
+      path: ['profile'],
+      message: `Patient profile does not satisfy schema version ${scenario.schemaVersion}`
+    })
+  }
+})
 
 export type ImmutablePatientScenario = z.infer<typeof ImmutablePatientScenarioSchema>
 
@@ -75,6 +85,18 @@ export const PatientReportedPainFactSchema = z.object({
   recordedAt: UtcTimestampSchema
 }).strict()
 export type PatientReportedPainFact = z.infer<typeof PatientReportedPainFactSchema>
+
+/** Learner-facing projection of a fact explicitly disclosed during history taking. */
+export const LearnerHistoryFactSchema = z.object({
+  factId: OpaqueIdSchema,
+  turnId: OpaqueIdSchema,
+  turnSequence: z.number().int().positive(),
+  field: z.string().trim().min(1).max(100),
+  section: z.string().trim().min(1).max(120),
+  value: PatientReportedValueSchema,
+  painEpisodeId: PainEpisodeIdSchema.nullable()
+}).strict()
+export type LearnerHistoryFact = z.infer<typeof LearnerHistoryFactSchema>
 
 export const PainHistoryCoverageSchema = z.object({
   painEpisodeId: PainEpisodeIdSchema.nullable(),
@@ -295,6 +317,7 @@ const EncounterRestoreSnapshotSchema = z.object({
   phase: EncounterPhaseSchema.nullable(),
   currentTurnSequence: z.number().int().nonnegative(),
   transcript: z.array(EncounterTranscriptTurnSchema),
+  historyFacts: z.array(LearnerHistoryFactSchema).default([]),
   localUtterances: z.array(LocalTranscriptUtteranceSchema),
   assessmentDraft: z.object({
     revision: z.number().int().positive(),
@@ -461,15 +484,16 @@ export const SessionHistoryEventSchema = z.discriminatedUnion('eventType', [
 
 export type SessionHistoryEvent = z.infer<typeof SessionHistoryEventSchema>
 
-/** Minimal, non-clinical audit record for bounded patient-turn failure paths. */
-export const SessionAuditEventSchema = z.object({
+/** Minimal, non-clinical audit record for bounded patient-turn processing outcomes. */
+export const PatientTurnAuditEventSchema = z.object({
   eventId: z.uuid(),
   sessionId: ApplicationSessionIdSchema,
   eventType: z.enum([
     'patient_turn_model_failure',
     'patient_turn_validation_failure',
     'patient_turn_recovered_after_validation_retry',
-    'patient_turn_lock_release_failure'
+    'patient_turn_lock_release_failure',
+    'patient_turn_provider_usage_missing'
   ]),
   occurredAt: UtcTimestampSchema,
   payload: z.object({
@@ -477,6 +501,40 @@ export const SessionAuditEventSchema = z.object({
     attemptCount: z.number().int().positive().max(2)
   }).strict()
 }).strict()
+
+const ScenarioGenerationAuditBase = z.object({
+  eventId: z.uuid(),
+  sessionId: ApplicationSessionIdSchema,
+  occurredAt: UtcTimestampSchema
+}).strict()
+
+/** Identifier-only audit for scenario-generation failures and incomplete provider usage. */
+export const ScenarioGenerationAuditEventSchema = z.discriminatedUnion('eventType', [
+  ScenarioGenerationAuditBase.extend({
+    eventType: z.literal('scenario_generation_failure'),
+    payload: z.object({
+      generationIdHash: z.string().regex(/^[a-f0-9]{64}$/),
+      failureStage: z.enum([
+        'conversation_create', 'input_token_count', 'token_reservation', 'response_stream',
+        'scenario_validation', 'setup_validation'
+      ]),
+      attemptCount: z.number().int().positive().max(2)
+    }).strict()
+  }).strict(),
+  ScenarioGenerationAuditBase.extend({
+    eventType: z.literal('scenario_generation_provider_usage_missing'),
+    payload: z.object({
+      generationIdHash: z.string().regex(/^[a-f0-9]{64}$/),
+      responseIdHash: z.string().regex(/^[a-f0-9]{64}$/),
+      attemptCount: z.number().int().positive().max(2)
+    }).strict()
+  }).strict()
+])
+
+export const SessionAuditEventSchema = z.union([
+  PatientTurnAuditEventSchema,
+  ScenarioGenerationAuditEventSchema
+])
 
 export type SessionAuditEvent = z.infer<typeof SessionAuditEventSchema>
 

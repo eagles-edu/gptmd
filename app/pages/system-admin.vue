@@ -171,7 +171,7 @@
           <div class="log-actions">
             <label class="visually-hidden" for="log-service">Service</label>
             <select id="log-service" v-model="selectedLogService" :disabled="!operatorAvailable" @change="loadLogs">
-              <option value="web">Web</option><option value="api">API</option><option value="worker">Worker</option>
+              <option v-for="service in serviceRows" :key="service.name" :value="service.name">{{ service.label }}</option>
             </select>
             <button class="text-button" type="button" :disabled="!operatorAvailable || logsLoading" @click="loadLogs">Refresh logs</button>
             <button class="text-button" type="button" :disabled="!operatorAvailable || actionBusy" @click="rotateLogs">Rotate journal</button>
@@ -193,7 +193,7 @@
 </template>
 
 <script setup lang="ts">
-type ServiceName = 'web' | 'api' | 'worker'
+type ServiceName = 'web' | 'api' | 'apiReplica' | 'worker'
 type SystemUnit = {
   service: ServiceName
   activeState: string
@@ -236,7 +236,7 @@ type SpeechUsage = { monthStart: string; charactersUsed: number; activeLearners:
 
 useHead({ title: 'GPTMD Systems' })
 const config = useRuntimeConfig()
-const { user, session, isConfigured, accessHeaders } = useGptmdAuth()
+const { user, isConfigured, accessHeaders } = useGptmdAuth()
 const overview = ref<Overview | null>(null)
 const logs = ref<SystemLog[]>([])
 const selectedLogService = ref<ServiceName>('api')
@@ -267,9 +267,12 @@ const dependencies = computed(() => Object.entries(overview.value?.dependencies 
 })))
 const serviceRows = computed(() => {
   const byName = new Map(overview.value?.systemdUnits.map((service) => [service.service, service]) ?? [])
-  return (['web', 'api', 'worker'] as const).map((name) => ({
+  const names: ServiceName[] = ['web', 'api']
+  if (byName.has('apiReplica')) names.push('apiReplica')
+  names.push('worker')
+  return names.map((name) => ({
     name,
-    label: name === 'web' ? 'Web' : name === 'api' ? 'API' : 'Worker',
+    label: name === 'web' ? 'Web' : name === 'api' ? 'API' : name === 'apiReplica' ? 'API replica' : 'Worker',
     activeState: byName.get(name)?.activeState ?? 'unavailable',
     subState: byName.get(name)?.subState ?? 'unknown',
     activeSince: byName.get(name)?.activeSince ?? null,
@@ -299,7 +302,7 @@ async function request<T>(path: string, init: { method?: 'GET' | 'POST' | 'PUT';
 }
 
 async function refresh(): Promise<void> {
-  if (!user.value || !session.value?.access_token || !isConfigured.value) return
+  if (!user.value || !isConfigured.value) return
   loading.value = true
   errorMessage.value = ''
   accessDenied.value = false
@@ -520,9 +523,9 @@ onMounted(() => {
 })
 onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
 watch(
-  [() => user.value?.id, () => session.value?.access_token],
-  ([subjectId, accessToken], [previousSubjectId, previousAccessToken]) => {
-    if (subjectId && accessToken && (subjectId !== previousSubjectId || accessToken !== previousAccessToken)) {
+  [() => user.value?.id],
+  ([subjectId], [previousSubjectId]) => {
+    if (subjectId && subjectId !== previousSubjectId) {
       void refresh()
     }
   }

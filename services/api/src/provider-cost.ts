@@ -36,14 +36,17 @@ export function estimateOpenAiResponseCost(input: {
   cacheWriteTokens: number
   outputTokens: number
 }): { pricingVersion: string; estimatedCostUsd: string } | null {
-  if (input.model !== 'gpt-6-luna') return null
-  const tier = input.serviceTier === 'default'
-    ? 'standard'
-    : input.serviceTier === 'flex'
-      ? 'flex'
-      : input.serviceTier === 'fast' || input.serviceTier === 'priority'
-        ? 'fast'
-        : null
+  const healthcareModel = input.model === 'gpt-6-luna-healthcare'
+  if (input.model !== 'gpt-6-luna' && !healthcareModel) return null
+  const tier = healthcareModel
+    ? input.serviceTier === 'default' ? 'standard' : null
+    : input.serviceTier === 'default'
+      ? 'standard'
+      : input.serviceTier === 'flex'
+        ? 'flex'
+        : input.serviceTier === 'fast' || input.serviceTier === 'priority'
+          ? 'fast'
+          : null
   if (!tier) return null
 
   const rates = GPT_6_LUNA_RATES[tier][input.inputTokens > LONG_CONTEXT_THRESHOLD ? 'long' : 'short']

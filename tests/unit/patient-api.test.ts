@@ -4,6 +4,7 @@ import { LocalTranscriptUtteranceSchema } from '../../app/schemas/patient-api'
 import { TEST_LEARNER_CHART_VITAL_SIGNS } from '../fixtures/patient-vital-signs.ts'
 
 const fetchMock = vi.fn()
+const sessionStorageValues = new Map<string, string>()
 const apiAuthHeaders = {
   Authorization: 'Bearer supabase-test-access-token',
   'X-GPTMD-Tenant-ID': 'tenant-test'
@@ -12,9 +13,15 @@ const apiAuthHeaders = {
 describe('patient API response contracts', () => {
   beforeEach(() => {
     fetchMock.mockReset()
+    sessionStorageValues.clear()
     vi.stubGlobal('useRuntimeConfig', () => ({ public: { apiBase: 'https://api.example.test/' } }))
     vi.stubGlobal('$fetch', fetchMock)
     vi.stubGlobal('useGptmdAuth', () => ({ accessHeaders: vi.fn().mockResolvedValue(apiAuthHeaders) }))
+    vi.stubGlobal('sessionStorage', {
+      getItem: (key: string) => sessionStorageValues.get(key) ?? null,
+      setItem: (key: string, value: string) => sessionStorageValues.set(key, value),
+      removeItem: (key: string) => sessionStorageValues.delete(key)
+    })
   })
 
   afterEach(() => {
@@ -36,19 +43,79 @@ describe('patient API response contracts', () => {
       createdAt: '2026-10-01T00:00:00.000Z',
       updatedAt: '2026-10-01T00:00:00.000Z',
       versions: {
-        promptVersion: 'patient-scenario-prompt-v13',
+        promptVersion: 'patient-scenario-prompt-v24',
         modelVersion: 'gpt-6-luna',
-        schemaVersion: 8,
+        schemaVersion: 11,
         policyVersion: 'patient-scenario-policy-v3'
       }
     }
     fetchMock.mockResolvedValue(session)
 
     await expect(usePatientApi().createSession()).resolves.toEqual(session)
+    expect(sessionStorageValues.size).toBe(0)
     expect(fetchMock).toHaveBeenCalledWith('https://api.example.test/api/sessions', {
       method: 'POST',
-      headers: apiAuthHeaders
+      headers: expect.objectContaining({
+        ...apiAuthHeaders,
+        'Idempotency-Key': expect.stringMatching(/^[A-Za-z0-9_-]{20,}$/)
+      })
     })
+  })
+
+  it('reuses one session-creation idempotency key when retrying after a lost response', async () => {
+    const session = {
+      sessionId: 's'.repeat(43),
+      status: 'initializing',
+      createdAt: '2026-10-01T00:00:00.000Z',
+      updatedAt: '2026-10-01T00:00:00.000Z',
+      versions: {
+        promptVersion: 'patient-scenario-prompt-v13',
+        modelVersion: 'gpt-6-luna',
+        schemaVersion: 8,
+        policyVersion: 'patient-scenario-policy-v3'
+      }
+    }
+    fetchMock.mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce(session)
+    await expect(usePatientApi().createSession()).rejects.toThrow('response lost')
+    const storedKey = sessionStorageValues.get('gptmd:pending-session-creation-idempotency-key')
+    expect(storedKey).toMatch(/^[A-Za-z0-9_-]{20,}$/)
+
+    await expect(usePatientApi().createSession()).resolves.toEqual(session)
+
+    const firstHeaders = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>
+    const secondHeaders = fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>
+    expect(firstHeaders['Idempotency-Key']).toMatch(/^[A-Za-z0-9_-]{20,}$/)
+    expect(secondHeaders['Idempotency-Key']).toBe(firstHeaders['Idempotency-Key'])
+    expect(sessionStorageValues.size).toBe(0)
+  })
+
+  it('keeps same-page session retries idempotent when browser storage is blocked', async () => {
+    vi.stubGlobal('sessionStorage', {
+      getItem: () => { throw new DOMException('Storage is blocked', 'SecurityError') },
+      setItem: () => { throw new DOMException('Storage is blocked', 'SecurityError') },
+      removeItem: () => { throw new DOMException('Storage is blocked', 'SecurityError') }
+    })
+    const session = {
+      sessionId: 's'.repeat(43),
+      status: 'initializing',
+      createdAt: '2026-10-01T00:00:00.000Z',
+      updatedAt: '2026-10-01T00:00:00.000Z',
+      versions: {
+        promptVersion: 'patient-scenario-prompt-v13',
+        modelVersion: 'gpt-6-luna',
+        schemaVersion: 8,
+        policyVersion: 'patient-scenario-policy-v3'
+      }
+    }
+    fetchMock.mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce(session)
+    const api = usePatientApi()
+
+    await expect(api.createSession()).rejects.toThrow('response lost')
+    await expect(api.createSession()).resolves.toEqual(session)
+
+    const firstHeaders = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>
+    const secondHeaders = fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>
+    expect(secondHeaders['Idempotency-Key']).toBe(firstHeaders['Idempotency-Key'])
   })
 
   it.each([undefined, '', 42, null, 'session-123'])('rejects an invalid session response: %s', async (sessionId) => {

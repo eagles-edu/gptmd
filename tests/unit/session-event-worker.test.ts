@@ -9,7 +9,7 @@ const turn = {
   acceptedAt: '2026-10-01T00:01:00.000Z', phase: 'history', learnerMessage: 'What brings you in?',
   versions: {
     promptVersion: 'patient-turn-prompt-v10', modelVersion: 'gpt-6-luna',
-    schemaVersion: 4, policyVersion: 'patient-turn-policy-v10', rubricVersion: null
+    schemaVersion: 4, policyVersion: 'patient-turn-policy-v11', rubricVersion: null
   },
   learnerModality: 'typed', patientResponse: 'I have pelvic pain.', patientReportedFacts: [], historyCoverage: [],
   patientReportedPainFacts: [],
@@ -79,8 +79,16 @@ function workerHarness(options: {
     occurred_at: Date
   }>
   existingAudit?: { session_id: string; turn_id_hash: string; event_type: string; attempt_count: number; occurred_at: Date }
+  existingScenarioAudit?: {
+    session_id: string; generation_id_hash: string; response_id_hash: string | null;
+    event_type: string; failure_stage: string | null; attempt_count: number; occurred_at: Date
+  }
   existingArchiveJob?: { terminal_event_id: string }
+  pendingExpiryOutbox?: boolean
+  noStreamEvent?: boolean
+  failExpiryApply?: boolean
   failInsert?: boolean
+  failDraftDelete?: boolean
   failArchiveJob?: boolean
   failUsageInsert?: boolean
   streamEvent?: unknown
@@ -92,6 +100,10 @@ function workerHarness(options: {
   }
 } = {}) {
   const order: string[] = []
+  let terminalExpiryOutboxExists = Boolean(options.pendingExpiryOutbox || (options.existing &&
+    (options.streamEvent as { eventType?: string } | undefined)?.eventType === 'terminal'))
+  let terminalExpiryApplied = false
+  const terminalExpiryAt = new Date(Date.parse(terminalEvent.payload.occurredAt) + 20 * 60 * 1000)
   const streamEventValue = options.streamEvent ?? event
   const streamEventRecord = streamEventValue as Record<string, unknown>
   const streamEvent = JSON.stringify(streamEventValue)
@@ -102,11 +114,21 @@ function workerHarness(options: {
       if (command[0] === 'XGROUP') return 'OK'
       if (command[0] === 'XAUTOCLAIM') return ['0-0', [], []]
       if (command[0] === 'XREADGROUP') {
+        if (options.noStreamEvent) return []
         return [['gptmd:session-events', [['1-0', ['event', streamEvent]]]]]
       }
       if (command[0] === 'EVAL') {
-        order.push('ack-delete')
-        return [1, 1]
+        if (command[1]?.includes('XACK')) {
+          order.push('ack-delete')
+          return [1, 1]
+        }
+        order.push('apply-expiry')
+        if (options.failExpiryApply) throw new Error('Redis expiry unavailable')
+        expect(command.slice(3, 6)).toEqual([
+          `gptmd:session:${sessionId}`, 'gptmd:patient:patient-profile-1', `gptmd:retries:${sessionId}`
+        ])
+        expect(command[6]).toBe(String(terminalExpiryAt.getTime()))
+        return 3
       }
       if (command[0] === 'XINFO' && command[1] === 'GROUPS') {
         return [[
@@ -131,6 +153,12 @@ function workerHarness(options: {
     }
     if (sql.includes('FROM session_turn_audits WHERE audit_id')) {
       return { rows: options.existingAudit ? [options.existingAudit] : [], rowCount: options.existingAudit ? 1 : 0 }
+    }
+    if (sql.includes('FROM session_scenario_generation_audits WHERE audit_id')) {
+      return {
+        rows: options.existingScenarioAudit ? [options.existingScenarioAudit] : [],
+        rowCount: options.existingScenarioAudit ? 1 : 0
+      }
     }
     if (sql.includes('SELECT sequence, event_ordinal, event_type, occurred_at')) {
       return options.existing
@@ -173,8 +201,30 @@ function workerHarness(options: {
       expect(values?.[1]).toBe(sessionId)
       return { rows: [], rowCount: 1 }
     }
+    if (sql.includes('INSERT INTO session_scenario_generation_audits')) {
+      if (options.failInsert) throw new Error('database unavailable')
+      order.push('insert-scenario-audit')
+      expect(values?.[1]).toBe(sessionId)
+      return { rows: [], rowCount: 1 }
+    }
     if (sql.includes('INSERT INTO session_outcomes')) {
       order.push('insert-outcome')
+      return { rows: [], rowCount: 1 }
+    }
+    if (sql.includes('INSERT INTO session_expiry_outbox')) {
+      order.push('insert-expiry-outbox')
+      expect(values).toEqual([sessionId, terminalEvent.eventId, terminalEvent.payload.occurredAt])
+      terminalExpiryOutboxExists = true
+      return { rows: [], rowCount: 1 }
+    }
+    if (sql.includes('SELECT expires_at FROM session_expiry_outbox')) {
+      order.push('read-expiry-deadline')
+      return { rows: [{ expires_at: terminalExpiryAt }], rowCount: 1 }
+    }
+    if (sql.includes('DELETE FROM app_assessment_drafts')) {
+      if (options.failDraftDelete) throw new Error('assessment draft database unavailable')
+      order.push('delete-draft')
+      expect(values).toEqual([sessionId])
       return { rows: [], rowCount: 1 }
     }
     if (sql.includes('INSERT INTO session_archive_jobs')) {
@@ -186,7 +236,30 @@ function workerHarness(options: {
     throw new Error(`Unexpected PostgreSQL query: ${sql}`)
   })
   const client = { query, release: vi.fn() } as unknown as PoolClient
-  const pool = { connect: vi.fn(async () => client) } as unknown as Pool
+  const pool = {
+    connect: vi.fn(async () => client),
+    query: vi.fn(async (sql: string, values?: unknown[]) => {
+      if (sql.includes('FROM session_expiry_outbox')) {
+        if (!terminalExpiryOutboxExists || terminalExpiryApplied) return { rows: [], rowCount: 0 }
+        order.push('read-expiry-outbox')
+        return {
+          rows: [{
+            session_id: sessionId,
+            terminal_event_id: terminalEvent.eventId,
+            patient_profile_id: 'patient-profile-1',
+            expires_at: terminalExpiryAt
+          }], rowCount: 1
+        }
+      }
+      if (sql.includes('UPDATE session_expiry_outbox')) {
+        order.push('mark-expiry-applied')
+        expect(values).toEqual([sessionId, terminalEvent.eventId])
+        terminalExpiryApplied = true
+        return { rows: [], rowCount: 1 }
+      }
+      throw new Error(`Unexpected PostgreSQL pool query: ${sql}`)
+    })
+  } as unknown as Pool
   const worker = createSessionEventWorker(redis, pool, {
     consumerName: 'test-worker', blockMs: 1, ...options.workerOptions
   })
@@ -248,7 +321,9 @@ describe('PostgreSQL session event worker', () => {
     await expect(harness.worker.processOnce()).resolves.toBe(1)
 
     expect(harness.order).toEqual([
-      'begin', 'insert', 'insert-outcome', 'insert-archive-job', 'commit', 'ack-delete'
+      'begin', 'insert', 'insert-outcome', 'insert-expiry-outbox', 'read-expiry-deadline',
+      'delete-draft', 'insert-archive-job', 'commit', 'read-expiry-outbox', 'apply-expiry',
+      'mark-expiry-applied', 'ack-delete'
     ])
     expect(harness.query).toHaveBeenCalledWith(expect.stringContaining('INSERT INTO session_archive_jobs'), [
       sessionId, terminalEvent.eventId
@@ -261,7 +336,9 @@ describe('PostgreSQL session event worker', () => {
 
     await expect(harness.worker.processOnce()).rejects.toThrow('archive queue database unavailable')
 
-    expect(harness.order).toEqual(['begin', 'insert', 'insert-outcome', 'rollback'])
+    expect(harness.order).toEqual([
+      'begin', 'insert', 'insert-outcome', 'insert-expiry-outbox', 'read-expiry-deadline', 'delete-draft', 'rollback'
+    ])
     expect(harness.redis.sendCommand.mock.calls.filter(([command]) => command[0] === 'EVAL')).toHaveLength(0)
   })
 
@@ -270,8 +347,74 @@ describe('PostgreSQL session event worker', () => {
 
     await expect(harness.worker.processOnce()).resolves.toBe(1)
 
-    expect(harness.order).toEqual(['begin', 'insert-archive-job', 'commit', 'ack-delete'])
+    expect(harness.order).toEqual([
+      'begin', 'delete-draft', 'insert-archive-job', 'insert-expiry-outbox', 'read-expiry-deadline',
+      'commit', 'read-expiry-outbox', 'apply-expiry', 'mark-expiry-applied', 'ack-delete'
+    ])
     expect(harness.query).not.toHaveBeenCalledWith(expect.stringContaining('INSERT INTO session_outcomes'), expect.anything())
+  })
+
+  it('keeps a terminal event pending until Redis expiry reconciliation succeeds', async () => {
+    const options = {
+      streamEvent: terminalEvent,
+      existing: true,
+      existingArchiveJob: { terminal_event_id: terminalEvent.eventId },
+      failExpiryApply: true
+    }
+    const harness = workerHarness(options)
+
+    await expect(harness.worker.processOnce()).rejects.toThrow('Redis expiry unavailable')
+    expect(harness.order).toEqual([
+      'begin', 'delete-draft', 'insert-archive-job', 'insert-expiry-outbox', 'read-expiry-deadline',
+      'commit', 'read-expiry-outbox', 'apply-expiry'
+    ])
+    expect(harness.order).not.toContain('mark-expiry-applied')
+    expect(harness.order).not.toContain('ack-delete')
+
+    options.failExpiryApply = false
+    await expect(harness.worker.processOnce()).resolves.toBe(1)
+    expect(harness.order.slice(-4)).toEqual([
+      'read-expiry-outbox', 'apply-expiry', 'mark-expiry-applied', 'ack-delete'
+    ])
+  })
+
+  it('replays a pending PostgreSQL expiry outbox row when its stream event is absent', async () => {
+    const harness = workerHarness({ pendingExpiryOutbox: true, noStreamEvent: true })
+
+    await expect(harness.worker.processOnce()).resolves.toBe(0)
+
+    expect(harness.order).toEqual(['read-expiry-outbox', 'apply-expiry', 'mark-expiry-applied'])
+    expect(harness.redis.sendCommand.mock.calls.filter(([command]) => command[0] === 'EVAL')).toHaveLength(1)
+  })
+
+  it('removes an assessment draft when a cancellation event is redelivered', async () => {
+    const harness = workerHarness({
+      streamEvent: terminalEvent,
+      existing: true,
+      existingArchiveJob: { terminal_event_id: terminalEvent.eventId }
+    })
+
+    await expect(harness.worker.processOnce()).resolves.toBe(1)
+
+    expect(harness.order).toEqual([
+      'begin', 'delete-draft', 'insert-archive-job', 'insert-expiry-outbox', 'read-expiry-deadline',
+      'commit', 'read-expiry-outbox', 'apply-expiry', 'mark-expiry-applied', 'ack-delete'
+    ])
+    expect(harness.query).toHaveBeenCalledWith(
+      expect.stringMatching(/DELETE FROM app_assessment_drafts/),
+      [sessionId]
+    )
+  })
+
+  it('keeps a cancellation event pending when assessment draft cleanup fails', async () => {
+    const harness = workerHarness({ streamEvent: terminalEvent, failDraftDelete: true })
+
+    await expect(harness.worker.processOnce()).rejects.toThrow('assessment draft database unavailable')
+
+    expect(harness.order).toEqual([
+      'begin', 'insert', 'insert-outcome', 'insert-expiry-outbox', 'read-expiry-deadline', 'rollback'
+    ])
+    expect(harness.redis.sendCommand.mock.calls.filter(([command]) => command[0] === 'EVAL')).toHaveLength(0)
   })
 
   it('keeps a terminal retry pending if its archive job points to a different terminal event', async () => {
@@ -283,7 +426,7 @@ describe('PostgreSQL session event worker', () => {
 
     await expect(harness.worker.processOnce()).rejects.toThrow('different terminal event')
 
-    expect(harness.order).toEqual(['begin', 'insert-archive-job', 'rollback'])
+    expect(harness.order).toEqual(['begin', 'delete-draft', 'insert-archive-job', 'rollback'])
     expect(harness.redis.sendCommand.mock.calls.filter(([command]) => command[0] === 'EVAL')).toHaveLength(0)
   })
 
@@ -512,7 +655,7 @@ describe('PostgreSQL session event worker', () => {
   it('persists a bounded turn-failure audit and acknowledges it only after commit', async () => {
     const audit = {
       eventId: '58fa91f0-77f4-4dc7-a055-7783f0270c00', sessionId,
-      eventType: 'patient_turn_validation_failure', occurredAt: turn.acceptedAt,
+      eventType: 'patient_turn_provider_usage_missing', occurredAt: turn.acceptedAt,
       payload: { turnIdHash: 'a'.repeat(64), attemptCount: 2 }
     } as const
     const harness = workerHarness({ streamEvent: audit })
@@ -543,6 +686,26 @@ describe('PostgreSQL session event worker', () => {
 
     expect(harness.order).toEqual(['begin', 'commit', 'ack-delete'])
     expect(harness.query).not.toHaveBeenCalledWith(expect.stringContaining('INSERT INTO session_turn_audits'), expect.anything())
+  })
+
+  it('persists a scenario-generation missing-usage audit before acknowledging it', async () => {
+    const audit = {
+      eventId: '8e6e210c-57a8-4ccf-b23a-9e69a34dc7f1', sessionId,
+      eventType: 'scenario_generation_provider_usage_missing', occurredAt: turn.acceptedAt,
+      payload: {
+        generationIdHash: 'd'.repeat(64), responseIdHash: 'e'.repeat(64), attemptCount: 1
+      }
+    } as const
+    const harness = workerHarness({ streamEvent: audit })
+
+    await expect(harness.worker.processOnce()).resolves.toBe(1)
+
+    expect(harness.order).toEqual(['begin', 'insert-scenario-audit', 'commit', 'ack-delete'])
+    expect(harness.query).toHaveBeenCalledWith(
+      expect.stringContaining('INSERT INTO session_scenario_generation_audits'),
+      [audit.eventId, sessionId, audit.payload.generationIdHash, audit.payload.responseIdHash,
+        audit.eventType, null, audit.payload.attemptCount, audit.occurredAt]
+    )
   })
 
   it('leaves an audit stream entry pending when its database transaction fails', async () => {

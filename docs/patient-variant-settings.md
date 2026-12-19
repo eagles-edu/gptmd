@@ -1,27 +1,28 @@
 # Patient Variant Voice and Variability Settings
 
 Each of the ten age/body portrait variants has an independent TEAECL-managed
-settings record. Only the GPTMD system administrator may control voices and
-communication variability; learners and hospital administrators must not
-select or edit model, voice, reasoning, or personality settings. The variant
-key selects presentation settings only; it does not determine the patient's
-clinical case, personality, age beyond the existing portrait bucket, or body
-type beyond the portrait selection already in use.
+voice settings record. Only the GPTMD system administrator may control voice
+settings; learners and hospital administrators must not select or edit model,
+voice, reasoning, or personality settings. A portrait variant selects voice
+presentation only. It does not determine the patient's traits, clinical case,
+or communication style. Legacy per-variant variability values remain in the
+storage contract for backward-compatible reads but are inactive and ignored by
+runtime; patient communication traits must be grounded in scenario facts.
 
 ## Variant keys
 
-| Variant key | Age band | Body type | Voice profile | Variability profile |
+| Variant key | Age band | Body type | Voice profile | Legacy variability |
 | --- | --- | --- | --- | --- |
-| `1019-average` | 10-19 | average | educator input required | educator input required |
-| `1019-heavy` | 10-19 | heavy | educator input required | educator input required |
-| `2029-average` | 20-29 | average | educator input required | educator input required |
-| `2029-heavy` | 20-29 | heavy | educator input required | educator input required |
-| `3039-average` | 30-39 | average | educator input required | educator input required |
-| `3039-heavy` | 30-39 | heavy | educator input required | educator input required |
-| `4049-average` | 40-49 | average | educator input required | educator input required |
-| `4049-heavy` | 40-49 | heavy | educator input required | educator input required |
-| `5059-average` | 50-59 | average | educator input required | educator input required |
-| `5059-heavy` | 50-59 | heavy | educator input required | educator input required |
+| `1019-average` | 10-19 | average | educator input required | inactive legacy data |
+| `1019-heavy` | 10-19 | heavy | educator input required | inactive legacy data |
+| `2029-average` | 20-29 | average | educator input required | inactive legacy data |
+| `2029-heavy` | 20-29 | heavy | educator input required | inactive legacy data |
+| `3039-average` | 30-39 | average | educator input required | inactive legacy data |
+| `3039-heavy` | 30-39 | heavy | educator input required | inactive legacy data |
+| `4049-average` | 40-49 | average | educator input required | inactive legacy data |
+| `4049-heavy` | 40-49 | heavy | educator input required | inactive legacy data |
+| `5059-average` | 50-59 | average | educator input required | inactive legacy data |
+| `5059-heavy` | 50-59 | heavy | educator input required | inactive legacy data |
 
 Each row owns a separate record and can be tuned independently. Values may be
 shared deliberately, but records must not alias another variant's mutable
@@ -36,13 +37,11 @@ must report when a selected voice is unavailable and use an explicit configured
 fallback; silently accepting the device's default voice does not satisfy this
 contract. Voice choice affects audio presentation only, never patient facts.
 
-The versioned variability profile must define allowed variation independently
-for mood, maturity, verbosity, health-literacy level, and willingness to
-disclose. Generation uses the session's persisted variation seed within these
-bounds, then pins the resulting persona for that session. Variability may
-change communication style, not case truth, symptoms, findings, test results,
-diagnosis, or rubric expectations. Do not reuse one seed across sessions as a
-promise of deterministic model prose.
+Legacy variability values are retained only to read existing settings records.
+They are not editable in the admin screen and are not applied during setup.
+Mood, developmental context, communication style, education, health literacy,
+and disclosure behavior must come from facts authored for the individual
+scenario; none may be inferred from age/body portrait keys.
 
 The editor for all ten variants, including browser voice previews and approval,
 is now exposed at `/system-admin/patient-variants`. The tenant selector and
@@ -52,10 +51,10 @@ administrators and learners cannot read or change these settings. The existing
 ten-key validation, revision checks, and append-only audit are preserved.
 Migration `026_patient_variant_settings.sql` is applied to the live database.
 
-For newly generated sessions, the API applies only tenant settings whose status
-is `approved`; drafts are inert. The selected variant's allowed persona values
-are chosen from the persisted session seed, and its voice settings are stored
-as a digest-checked snapshot with the immutable scenario. Idempotent setup
+For newly generated sessions, the API applies only approved voice settings;
+drafts are inert. The selected variant's voice settings are stored as a
+digest-checked snapshot with the immutable scenario. The scenario-generated
+persona is preserved unchanged across portrait variants. Idempotent setup
 retry and PostgreSQL-to-Redis recovery reuse that same snapshot. Learner
 playback waits briefly for browser voice enumeration, selects the configured
 voice or explicit fallback, and uses the configured locale, rate, pitch, and

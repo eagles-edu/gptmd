@@ -2,7 +2,7 @@ import { createHmac, randomUUID } from 'node:crypto'
 import { createConnection } from 'node:net'
 import { z } from 'zod'
 
-export const SYSTEM_SERVICES = ['web', 'api', 'worker'] as const
+export const SYSTEM_SERVICES = ['web', 'api', 'apiReplica', 'worker'] as const
 export type SystemService = typeof SYSTEM_SERVICES[number]
 export type SystemOperation =
   | { action: 'overview'; actor: string; requestId: string }

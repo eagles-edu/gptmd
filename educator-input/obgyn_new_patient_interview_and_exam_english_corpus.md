@@ -731,148 +731,148 @@ Condition-focused probes above are organized by symptom pattern. Multiple condit
 
 ## Appendix A. Condition coverage index
 
-Each entry in the attached reference is included below and linked to the closest focused probe set in Section 9. Use the core history in Sections 1–8 as appropriate for every condition. Some entries use more than one probe set.
+Each entry in the attached reference is included below and linked to the closest focused probe set in Section 9. Use the core history in Sections 1–8 as appropriate for every condition. Some entries use more than one probe set. The primary decision-pack ID links each record to its educator-review family in the [decision-pack index](../docs/educator-decision-pack-index.md); the mapping is organizational and does not approve a clinical action or rubric.
 
-| Condition or care record | Focused probe set(s) |
-|---|---|
-| Abnormal uterine bleeding | 9.A / 9.W |
-| Adenomyosis | 9.B |
-| Adnexal tumors and masses | 9.D / 9.O |
-| Amenorrhea | 9.I / 9.U |
-| Amniotic band syndrome | 9.K / 9.R |
-| Anterior vaginal prolapse (cystocele) | 9.G |
-| Asherman syndrome (intrauterine adhesions) | 9.C / 9.L |
-| Atypical isoimmunization | 9.J / 9.X |
-| Bacterial vaginosis | 9.E / 9.H / 9.W |
-| Bladder outlet obstruction | 9.F |
-| Bleeding during pregnancy | 9.A / 9.W, 9.J / 9.X |
-| Cancer | 9.O |
-| Cancer during pregnancy | 9.J / 9.X, 9.O |
-| Cervical cancer | 9.A / 9.W, 9.O |
-| Cervical dysplasia | 9.A / 9.W, 9.O |
-| Cholestasis of pregnancy | 9.J / 9.X |
-| Chronic pelvic pain | 9.B |
-| Congenital cystic adenomatoid malformation (CCAM) | 9.K / 9.R |
-| Congenital diaphragmatic hernia (CDH) | 9.K / 9.R |
-| Congenital high airway obstruction syndrome (CHAOS) | 9.K / 9.R |
-| Conjoined twins | 9.K / 9.R |
-| Diaphragmatic hernia | 9.K / 9.R |
-| Double uterus | 9.L / 9.R |
-| Ectopic pregnancy | 9.C / 9.L, 9.J / 9.X |
-| Endometrial cancer | 9.A / 9.W, 9.O |
-| Endometriosis | 9.B |
-| Extrapelvic endometriosis | 9.B |
-| Fallopian tube cancer | 9.D / 9.O, 9.O |
-| Fecal incontinence | 9.F, 9.G |
-| Female infertility | 9.I / 9.U |
-| Female sexual dysfunction | 9.B |
-| Fetal anemia | 9.K / 9.R |
-| Fetal heart disease | 9.J / 9.X, 9.K / 9.R |
-| Fetal macrosomia | 9.K / 9.R |
-| Germ cell tumors | 9.D / 9.O |
-| Gestational diabetes | 9.J / 9.X |
-| Granulosa cell tumor | 9.D / 9.O |
-| Heart disease in pregnancy | 9.J / 9.X |
-| Heavy menstrual bleeding | 9.A / 9.W |
-| High blood pressure (hypertension) | 9.J / 9.X |
-| Hirsutism | 9.I / 9.U |
-| HPV infection | 9.E / 9.H / 9.W, 9.P |
-| Imperforate hymen | 9.H / 9.R |
-| Incompetent cervix | 9.C / 9.L |
-| Infertility | 9.I / 9.U |
-| Lichen planus | 9.E / 9.H / 9.W |
-| Lichen sclerosus | 9.E / 9.H / 9.W |
-| Lower genital tract dysplasia | 9.A / 9.W, 9.E / 9.H / 9.W, 9.O |
-| Mediastinal teratoma | 9.D / 9.O, 9.K / 9.R |
-| Menopause | 9.N |
-| Menstrual cramps | 9.B |
-| Miscarriage | 9.C / 9.L |
-| Mullerian anomalies | 9.L / 9.R |
-| Multiple gestation | 9.J / 9.K |
-| Ovarian cancer | 9.D / 9.O, 9.O |
-| Ovarian cysts | 9.D / 9.O |
-| Ovarian remnant syndrome | 9.D / 9.O, 9.S |
-| Overactive bladder | 9.F |
-| Pediatric neck masses | 9.Y |
-| Pelvic organ prolapse | 9.G |
-| Perimenopause | 9.N |
-| Peripartum cardiomyopathy | 9.Q |
-| Peritoneal cancer | 9.D / 9.O, 9.O |
-| Placenta accreta | 9.J / 9.X |
-| Placenta previa | 9.J / 9.X |
-| Polycystic ovary syndrome (PCOS) | 9.I / 9.U |
-| Posterior vaginal prolapse (rectocele) | 9.G |
-| Post-hysterectomy prolapse | 9.G, 9.S |
-| Postmenopausal bleeding | 9.A / 9.W |
-| Postpartum preeclampsia | 9.J / 9.X, 9.Q |
-| Preeclampsia | 9.J / 9.X |
-| Pregestational diabetes | 9.J / 9.X |
-| Pregnancy after transplant | 9.J / 9.X |
-| Premature birth | 9.J / 9.X |
-| Preterm labor | 9.J / 9.X |
-| Primary ovarian insufficiency | 9.D / 9.O, 9.N |
-| Pulmonary sequestration | 9.K / 9.R |
-| Rectovaginal fistula | 9.S |
-| Recurrent miscarriage | 9.C / 9.L |
-| Rh disease | 9.J / 9.X |
-| Rupture of membranes | 9.J / 9.X |
-| Sacrococcygeal teratoma (SCT) | 9.D / 9.O, 9.K / 9.R |
-| Septate uterus | 9.C / 9.L |
-| Sexually transmitted diseases (STDs) | 9.E / 9.H / 9.W |
-| Small bowel prolapse (enterocele) | 9.G |
-| Spina bifida | 9.K / 9.R |
-| Stress incontinence | 9.F |
-| Thoracic endometriosis | 9.B |
-| Thrombophilia | 9.J / 9.X |
-| Transvaginal mesh complications | 9.S |
-| Twin anemia-polycythemia sequence (TAPS) | 9.K / 9.R |
-| Twin reversed arterial perfusion (TRAP) sequence | 9.K / 9.R |
-| Twin-to-twin transfusion syndrome (TTTS) | 9.K / 9.R |
-| Urethral diverticulum | 9.F |
-| Urge incontinence | 9.F |
-| Urinary incontinence | 9.F |
-| Uterine anomalies | 9.L / 9.R |
-| Uterine isthmocele | 9.C / 9.L, 9.S |
-| Uterine polyps | 9.A / 9.W |
-| Uterine prolapse | 9.G |
-| Uterine sarcoma | 9.A / 9.W |
-| Vaginal agenesis | 9.H / 9.R |
-| Vaginal atrophy | 9.N |
-| Vaginal bleeding | 9.A / 9.W |
-| Vaginal cancer | 9.E / 9.H / 9.W, 9.O |
-| Vaginal fistula | 9.S |
-| Vaginal septum | 9.H / 9.R |
-| Vaginitis | 9.E / 9.H / 9.W |
-| Vesicovaginal fistula | 9.S |
-| Vulvar cancer | 9.E / 9.H / 9.W, 9.O |
-| Vulvar dysplasia | 9.A / 9.W, 9.E / 9.H / 9.W, 9.O |
-| Vulvodynia | 9.B |
-| Yeast infection (vaginal) | 9.E / 9.H / 9.W, 9.P |
-| Uterine fibroids | 9.A / 9.W |
-| Pelvic inflammatory disease | 9.P |
-| Urinary tract infections | 9.F, 9.P |
-| Cervicitis | 9.E / 9.H / 9.W, 9.P |
-| Abnormal Pap smear | 9.A / 9.W |
-| Cervical polyps | 9.A / 9.W |
-| Chronic urinary tract infections | 9.F, 9.P |
-| Interstitial cystitis | 9.F |
-| Urinary retention | 9.F |
-| Pelvic floor disorders | 9.G |
-| Vaginal prolapse | 9.G |
-| Dermoid cyst | 9.D / 9.O |
-| Fitz-Hugh–Curtis syndrome | 9.P |
-| Vaginismus | 9.B |
-| Vaginal cysts | 9.E / 9.H / 9.W |
-| Premenstrual syndrome (PMS) | 9.B |
-| Trichomoniasis | 9.E / 9.H / 9.W |
-| Well-woman / preventive gynecologic visit | 9.T / 9.V |
-| Breast health assessment and breast-cancer screening | 9.M, 9.O |
-| Pelvic examination | 9.T / 9.V |
-| Cervical cancer screening | 9.A / 9.W, 9.O, 9.T / 9.V |
-| Contraception counseling and management | 9.T / 9.V |
-| Preconception care | 9.I / 9.U |
-| Routine prenatal / antenatal care | 9.T / 9.V |
-| Postpartum / postnatal care | 9.Q |
+| Condition or care record | Focused probe set(s) | Primary decision pack |
+|---|---|---|
+| Abnormal uterine bleeding | 9.A / 9.W | P01 |
+| Adenomyosis | 9.B | P01 |
+| Adnexal tumors and masses | 9.D / 9.O | P07 |
+| Amenorrhea | 9.I / 9.U | P01 |
+| Amniotic band syndrome | 9.K / 9.R | P11 |
+| Anterior vaginal prolapse (cystocele) | 9.G | P09 |
+| Asherman syndrome (intrauterine adhesions) | 9.C / 9.L | P01 |
+| Atypical isoimmunization | 9.J / 9.X | P10 |
+| Bacterial vaginosis | 9.E / 9.H / 9.W | P05 |
+| Bladder outlet obstruction | 9.F | P09 |
+| Bleeding during pregnancy | 9.A / 9.W, 9.J / 9.X | P10 |
+| Cancer | 9.O | P07 |
+| Cancer during pregnancy | 9.J / 9.X, 9.O | P07 |
+| Cervical cancer | 9.A / 9.W, 9.O | P07 |
+| Cervical dysplasia | 9.A / 9.W, 9.O | P06 |
+| Cholestasis of pregnancy | 9.J / 9.X | P10 |
+| Chronic pelvic pain | 9.B | P02 |
+| Congenital cystic adenomatoid malformation (CCAM) | 9.K / 9.R | P11 |
+| Congenital diaphragmatic hernia (CDH) | 9.K / 9.R | P11 |
+| Congenital high airway obstruction syndrome (CHAOS) | 9.K / 9.R | P11 |
+| Conjoined twins | 9.K / 9.R | P11 |
+| Diaphragmatic hernia | 9.K / 9.R | P11 |
+| Double uterus | 9.L / 9.R | P08 |
+| Ectopic pregnancy | 9.C / 9.L, 9.J / 9.X | P10 |
+| Endometrial cancer | 9.A / 9.W, 9.O | P07 |
+| Endometriosis | 9.B | P02 |
+| Extrapelvic endometriosis | 9.B | P02 |
+| Fallopian tube cancer | 9.D / 9.O | P07 |
+| Fecal incontinence | 9.G | P09 |
+| Female infertility | 9.I / 9.U | P03 |
+| Female sexual dysfunction | 9.B | P04 |
+| Fetal anemia | 9.K / 9.R | P11 |
+| Fetal heart disease | 9.J / 9.X, 9.K / 9.R | P11 |
+| Fetal macrosomia | 9.K / 9.R | P11 |
+| Germ cell tumors | 9.D / 9.O | P07 |
+| Gestational diabetes | 9.J / 9.X | P10 |
+| Granulosa cell tumor | 9.D / 9.O | P07 |
+| Heart disease in pregnancy | 9.J / 9.X | P10 |
+| Heavy menstrual bleeding | 9.A / 9.W | P01 |
+| High blood pressure (hypertension) | 9.J / 9.X | P10 |
+| Hirsutism | 9.I / 9.U | P03 |
+| HPV infection | 9.E / 9.H / 9.W, 9.P | P05 |
+| Imperforate hymen | 9.H / 9.R | P08 |
+| Incompetent cervix | 9.C / 9.L | P10 |
+| Infertility | 9.I / 9.U | P03 |
+| Lichen planus | 9.E / 9.H / 9.W | P04 |
+| Lichen sclerosus | 9.E / 9.H / 9.W | P04 |
+| Lower genital tract dysplasia | 9.A / 9.W, 9.E / 9.H / 9.W, 9.O | P06 |
+| Mediastinal teratoma | 9.D / 9.O, 9.K / 9.R | P11 |
+| Menopause | 9.N | P04 |
+| Menstrual cramps | 9.B | P01 |
+| Miscarriage | 9.C / 9.L | P10 |
+| Mullerian anomalies | 9.L / 9.R | P08 |
+| Multiple gestation | 9.J / 9.K | P11 |
+| Ovarian cancer | 9.D / 9.O | P07 |
+| Ovarian cysts | 9.D / 9.O | P07 |
+| Ovarian remnant syndrome | 9.D / 9.O, 9.S | P07 |
+| Overactive bladder | 9.F | P09 |
+| Pediatric neck masses | 9.Y | P12 |
+| Pelvic organ prolapse | 9.G | P09 |
+| Perimenopause | 9.N | P04 |
+| Peripartum cardiomyopathy | 9.Q | P10 |
+| Peritoneal cancer | 9.D / 9.O | P07 |
+| Placenta accreta | 9.J / 9.X | P10 |
+| Placenta previa | 9.J / 9.X | P10 |
+| Polycystic ovary syndrome (PCOS) | 9.I / 9.U | P03 |
+| Posterior vaginal prolapse (rectocele) | 9.G | P09 |
+| Post-hysterectomy prolapse | 9.G, 9.S | P09 |
+| Postmenopausal bleeding | 9.A / 9.W | P01 |
+| Postpartum preeclampsia | 9.J / 9.X, 9.Q | P10 |
+| Preeclampsia | 9.J / 9.X | P10 |
+| Pregestational diabetes | 9.J / 9.X | P10 |
+| Pregnancy after transplant | 9.J / 9.X | P10 |
+| Premature birth | 9.J / 9.X | P10 |
+| Preterm labor | 9.J / 9.X | P10 |
+| Primary ovarian insufficiency | 9.D / 9.O, 9.N | P03 |
+| Pulmonary sequestration | 9.K / 9.R | P11 |
+| Rectovaginal fistula | 9.S | P09 |
+| Recurrent miscarriage | 9.C / 9.L | P10 |
+| Rh disease | 9.J / 9.X | P10 |
+| Rupture of membranes | 9.J / 9.X | P10 |
+| Sacrococcygeal teratoma (SCT) | 9.D / 9.O, 9.K / 9.R | P11 |
+| Septate uterus | 9.C / 9.L | P08 |
+| Sexually transmitted diseases (STDs) | 9.E / 9.H / 9.W | P05 |
+| Small bowel prolapse (enterocele) | 9.G | P09 |
+| Spina bifida | 9.K / 9.R | P11 |
+| Stress incontinence | 9.F | P09 |
+| Thoracic endometriosis | 9.B | P02 |
+| Thrombophilia | 9.J / 9.X | P10 |
+| Transvaginal mesh complications | 9.S | P09 |
+| Twin anemia-polycythemia sequence (TAPS) | 9.K / 9.R | P11 |
+| Twin reversed arterial perfusion (TRAP) sequence | 9.K / 9.R | P11 |
+| Twin-to-twin transfusion syndrome (TTTS) | 9.K / 9.R | P11 |
+| Urethral diverticulum | 9.F | P09 |
+| Urge incontinence | 9.F | P09 |
+| Urinary incontinence | 9.F | P09 |
+| Uterine anomalies | 9.L / 9.R | P08 |
+| Uterine isthmocele | 9.C / 9.L, 9.S | P01 |
+| Uterine polyps | 9.A / 9.W | P01 |
+| Uterine prolapse | 9.G | P09 |
+| Uterine sarcoma | 9.A / 9.W | P07 |
+| Vaginal agenesis | 9.H / 9.R | P08 |
+| Vaginal atrophy | 9.N | P04 |
+| Vaginal bleeding | 9.A / 9.W | P01 |
+| Vaginal cancer | 9.E / 9.H / 9.W, 9.O | P07 |
+| Vaginal fistula | 9.S | P09 |
+| Vaginal septum | 9.H / 9.R | P08 |
+| Vaginitis | 9.E / 9.H / 9.W | P05 |
+| Vesicovaginal fistula | 9.S | P09 |
+| Vulvar cancer | 9.E / 9.H / 9.W, 9.O | P07 |
+| Vulvar dysplasia | 9.A / 9.W, 9.E / 9.H / 9.W, 9.O | P06 |
+| Vulvodynia | 9.B | P04 |
+| Yeast infection (vaginal) | 9.E / 9.H / 9.W, 9.P | P05 |
+| Uterine fibroids | 9.A / 9.W | P01 |
+| Pelvic inflammatory disease | 9.P | P05 |
+| Urinary tract infections | 9.F, 9.P | P09 |
+| Cervicitis | 9.E / 9.H / 9.W, 9.P | P05 |
+| Abnormal Pap smear | 9.A / 9.W | P06 |
+| Cervical polyps | 9.A / 9.W | P07 |
+| Chronic urinary tract infections | 9.F, 9.P | P09 |
+| Interstitial cystitis | 9.F | P09 |
+| Urinary retention | 9.F | P09 |
+| Pelvic floor disorders | 9.G | P09 |
+| Vaginal prolapse | 9.G | P09 |
+| Dermoid cyst | 9.D / 9.O | P07 |
+| Fitz-Hugh–Curtis syndrome | 9.P | P05 |
+| Vaginismus | 9.B | P04 |
+| Vaginal cysts | 9.E / 9.H / 9.W | P07 |
+| Premenstrual syndrome (PMS) | 9.B | P01 |
+| Trichomoniasis | 9.E / 9.H / 9.W | P05 |
+| Well-woman / preventive gynecologic visit | 9.T / 9.V | P13 |
+| Breast health assessment and breast-cancer screening | 9.M, 9.O | P14 |
+| Pelvic examination | 9.T / 9.V | P15 |
+| Cervical cancer screening | 9.A / 9.W, 9.O, 9.T / 9.V | P16 |
+| Contraception counseling and management | 9.T / 9.V | P17 |
+| Preconception care | 9.I / 9.U | P18 |
+| Routine prenatal / antenatal care | 9.T / 9.V | P19 |
+| Postpartum / postnatal care | 9.Q | P20 |
 
 ## Appendix B. Field coverage check
 

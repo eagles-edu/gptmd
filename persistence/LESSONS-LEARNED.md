@@ -9,6 +9,12 @@ rule. Do not add speculative or transcript-only observations.
 
 **Lesson:** Trigger: repository status checks can target the wrong project's Hermes and CuratorMD state when curatormdStatus.profile is set in VS Code User settings shared by several workspaces. Lesson: bind each repository to its own Hermes profile at workspace scope. Preventative rule: set curatormdStatus.profile in that repository's .vscode/settings.json; for this workspace use vuepy05-coding. Do not put a repository-specific CuratorMD profile in VS Code User settings.
 
+## Keep Hermes stdio environment values as strings
+
+**Date:** 2026-12-11
+
+**Lesson:** Hermes requires every value in a stdio MCP server's `env` mapping to be a string. YAML may parse unquoted values such as `false`, `8000`, or `null` as native booleans, numbers, or nulls. Quote these values in profile configuration and confirm they remain strings before retrying the server.
+
 ## Separate GPTMD implementation status from modernization targets
 
 **Date:** 2026-09-30
@@ -170,3 +176,96 @@ rule. Do not add speculative or transcript-only observations.
 
 <!-- curatormd:record_id=57f0c765f837ac4f54017cbe9e419251;content_sha256=a7312a64405c98a048880f4bc6eb2d5a195594e6211ca1ce44b556335e27da2c -->
 <!-- curatormd:fingerprint=5db31d652014555fc3221b737a33e2ee9244c22583cfeec24b1faf1073a6c954 -->
+
+<!-- curatormd-v2:sde:cd945c9e482f6a3e09af369b8cfe04b6b8b4c1fd65296b5f1aa0daa3e399835b:start -->
+### Connect GPTMD’s gptmd\-coding Hermes profile to its existing CuratorMD V2 registration \(SDE candidate 3d36cb6404424e558635f447d81642c9\)
+
+- SDE: `3d36cb6404424e558635f447d81642c9`
+- Significance: 2 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-12T11:42:55+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md, persistence/LESSONS\-LEARNED\.md\.
+- Decision receipt: `50526ea040bb4d379a75228817708239`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `2848f63460e6695a2bcb9b77169974d33b23e4a00f58c80749d6a5b34093c90b`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `882902d9142e459ec6876bcde4a5381df0b57935a303076fe67339064b64c223`
+- Supporting facts SHA-256: `3f66f28f8359d1ea5d23278aae3040196798a987011accdf8b951ee57f81ea8b`
+- Evidence state SHA-256: `4e9d029d0e0521fa1f95219b1a95afa327690f85607eeb827ccaf3ecdccc2366`
+- Destination baseline SHA-256: `3d571c4c15edb7aeb9e321ceb55987908f772d45f1fe5cdcd0b354b3d05592b7`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-11-25T17:39:24+07:00`
+- Successfully completed: `unknown`
+- Problem / plan task: Connect GPTMD’s gptmd\-coding Hermes profile to its existing CuratorMD V2 registration and retire only its active CuratorMD V1 entrypoints\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-12T11:42:55+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Retrospective, owner\-reported Nov 13\-Dec 11 \(dev\-end unverified\): profile/config checks and source tests were treated as live GPTMD process proof; health from other projects was applied to GPTMD; missing Hermes trust context was confused with server failure and rejected write; active curatormd\_v2 profiles conflicted with a curator\_v2 hook template; installed Hermes lacked context injection; missing XDG/DBUS variables left probes unknown; an invalid disabled\-server override caused invalid transport; purge\-retry/review flags exceeded scope; event cursor/receipt was unchecked; goal/SDE completion occurred with gates open; consumer settings were mixed into Curator docs; V1 preservation was claimed without a hash baseline\. Repairs: fresh GPTMD profile, bridge\-scoped bus env, canonical hook, plugin 0\.1\.71 write\-only, health 7/7 in both profiles, durable processed/applied receipt, 716/92/84/35 tests and 8/8 lifecycle diagnostics\. V1 data still lacks hash comparison\.
+- 2026\-12\-11: Corrected the Hermes Core Curator hook template/README from legacy curator\_v2 to curatormd\_v2, matching both active GPTMD profiles; added an alias regression assertion\. Installed Codex plugin is 0\.1\.71 and its default route is write\-only \(no purge retry\)\. Fresh Hermes probe: GPTMD health 7/7 healthy, no gates\. GPTMD profile event hermes\-b25a580e4e077e46699107300af5f02f4c57753d5dc6f180a8334c5c850a82f9 for this goal is acknowledged once; Curator stores the same ID as processed/applied, cursor=1, payload scrubbed\. Tests: Curator 716/716; Hermes bridge/runtime/hook 92/92; VS Code health/status 84/84; Codex lifecycle 35/35; manifests valid\. Historical goal facts report V1 bindings retired and inbox/backups preserved; inbox files remain and no V1 paths changed this turn\. GPTMD evidence\.adapters is empty, so trusted current criterion evidence capture is not configured; leave the broader goal active\.
+- Owner\-reported outcome \(unverified\): Nov 13\-Dec 11 \(dev\-end date unverified\): I treated config/profile checks as GPTMD runtime proof; reused health across repos; mixed consumer settings with Curator system docs; used invalid disabled\-server config \(Codex: invalid transport\)\. Direct Codex MCP lacked Hermes trust, distinct from rejected fact\-write\. Alias/context fixes and source tests were mistaken for installed\-runtime adoption; an early goal\_finish/SDE claimed completion with gates open\. Event cursor/order and durable receipt went unchecked\. Repairs: scoped routing, gptmd\-coding\-fresh, matching curatormd\_v2 hook, user\-bus env to bridge, removed default purge\-retry, installed 0\.1\.71\. Today health is 7/7/no gates; 716 Python and 84 VS Code tests, Pyright, Pylint, Bandit, audit, manifests and diff checks pass\. Live hook receipt and V1/data preservation remain unverified; goal active\. Prevent: bind proof to repo/profile/process; distinguish config, source tests, installed runtime and receipts; read back before completion\.
+
+#### Lessons learned
+
+- Find this lesson when Curator health is unknown, a Hermes profile or bridge fails, or source tests are being treated as live GPTMD proof\.
+
+- Future utility: Find this lesson when Curator health is unknown, a Hermes profile or bridge fails, or source tests are being treated as live GPTMD proof\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+- `persistence/LESSONS-LEARNED.md`
+<!-- curatormd-v2:block-sha256:24c42ceddc201844ce3a62a140638cd42d6a5c3944d463c5947196ae18a445ea -->
+<!-- curatormd-v2:sde:cd945c9e482f6a3e09af369b8cfe04b6b8b4c1fd65296b5f1aa0daa3e399835b:end -->
+
+<!-- curatormd-v2:sde:55403b89f7d6ba14e4d9e1044d98aae478106ee6b3873361b38001160cee191a:start -->
+### Connect GPTMD’s gptmd\-coding Hermes profile to its existing CuratorMD V2 registration \(SDE candidate cbba0b8dc9ac49f799d0e615d6dabcd0\)
+
+- SDE: `cbba0b8dc9ac49f799d0e615d6dabcd0`
+- Significance: 2 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-12T11:45:50+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md, persistence/LESSONS\-LEARNED\.md\.
+- Decision receipt: `e0d5da47e1064d6cb5fa4944831ae911`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `07e0504a1db632349d00c299aeed60123c7ec3382ff6a078cf7a6a03d8576311`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `2c3f58e2725addcda84fcb552c4f39e70843e4627ba999c0ec711be24c8b1d9e`
+- Supporting facts SHA-256: `91d69091bf531b9a56ffa747f201c5566f3558202abb343531e1ce117c45c408`
+- Evidence state SHA-256: `6dc0077c39cd00d357f97f7d2993546eba289b8d0393fdc53cdece41419094c7`
+- Destination baseline SHA-256: `b3b61e77bc96a2919bcda573e1bc2b6138ca82a14056de3b854bda7a3b892442`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-11-25T17:39:24+07:00`
+- Successfully completed: `unknown`
+- Problem / plan task: Connect GPTMD’s gptmd\-coding Hermes profile to its existing CuratorMD V2 registration and retire only its active CuratorMD V1 entrypoints\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-12T11:45:50+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Retrospective, owner\-reported Nov 13\-Dec 11 \(dev\-end unverified\): profile/config checks and source tests were treated as live GPTMD process proof; health from other projects was applied to GPTMD; missing Hermes trust context was confused with server failure and rejected write; active curatormd\_v2 profiles conflicted with a curator\_v2 hook template; installed Hermes lacked context injection; missing XDG/DBUS variables left probes unknown; an invalid disabled\-server override caused invalid transport; purge\-retry/review flags exceeded scope; event cursor/receipt was unchecked; goal/SDE completion occurred with gates open; consumer settings were mixed into Curator docs; V1 preservation was claimed without a hash baseline\. Repairs: fresh GPTMD profile, bridge\-scoped bus env, canonical hook, plugin 0\.1\.71 write\-only, health 7/7 in both profiles, durable processed/applied receipt, 716/92/84/35 tests and 8/8 lifecycle diagnostics\. V1 data still lacks hash comparison\.
+- 2026\-12\-11: Corrected the Hermes Core Curator hook template/README from legacy curator\_v2 to curatormd\_v2, matching both active GPTMD profiles; added an alias regression assertion\. Installed Codex plugin is 0\.1\.71 and its default route is write\-only \(no purge retry\)\. Fresh Hermes probe: GPTMD health 7/7 healthy, no gates\. GPTMD profile event hermes\-b25a580e4e077e46699107300af5f02f4c57753d5dc6f180a8334c5c850a82f9 for this goal is acknowledged once; Curator stores the same ID as processed/applied, cursor=1, payload scrubbed\. Tests: Curator 716/716; Hermes bridge/runtime/hook 92/92; VS Code health/status 84/84; Codex lifecycle 35/35; manifests valid\. Historical goal facts report V1 bindings retired and inbox/backups preserved; inbox files remain and no V1 paths changed this turn\. GPTMD evidence\.adapters is empty, so trusted current criterion evidence capture is not configured; leave the broader goal active\.
+- 2026\-12\-11 continuation: GPTMD diagnostics now check project/checklist registration, both live profile routes, seven separate health dependencies, exact failed\-event metadata, durable receipt integrity, plugin parity, V1 inbox retention, and unchanged worktree bytes\. Eleven adversarial diagnostic tests pass\. Full npm run check passes 487 unit tests plus 66 browser, 44 encounter\-preflight, 10 viewport, and one mobile\-viewer test\. A temporary checklist\-ID rename correctly triggered project\-config\-stale and was reverted; Hermes then connected with trusted GPTMD context\. Health is degraded only by event 1761e174\-e491\-4768\-96fc\-c8d85d427675 \(fact\.recorded, EvidenceAdapterError, one attempt\)\. Its initial cause remains unproven; current evidence verification reruns the same diagnostic, which now exits nonzero on this retained failure, preventing that evidence from being revalidated\.
+- Owner\-reported outcome \(unverified\): Nov 13\-Dec 11 \(dev\-end date unverified\): I treated config/profile checks as GPTMD runtime proof; reused health across repos; mixed consumer settings with Curator system docs; used invalid disabled\-server config \(Codex: invalid transport\)\. Direct Codex MCP lacked Hermes trust, distinct from rejected fact\-write\. Alias/context fixes and source tests were mistaken for installed\-runtime adoption; an early goal\_finish/SDE claimed completion with gates open\. Event cursor/order and durable receipt went unchecked\. Repairs: scoped routing, gptmd\-coding\-fresh, matching curatormd\_v2 hook, user\-bus env to bridge, removed default purge\-retry, installed 0\.1\.71\. Today health is 7/7/no gates; 716 Python and 84 VS Code tests, Pyright, Pylint, Bandit, audit, manifests and diff checks pass\. Live hook receipt and V1/data preservation remain unverified; goal active\. Prevent: bind proof to repo/profile/process; distinguish config, source tests, installed runtime and receipts; read back before completion\.
+
+#### Lessons learned
+
+- Find when GPTMD Curator V2 health is unknown/degraded, profile\-list output is being treated as runtime proof, or evidence\-gated event handling stalls\.
+
+- Future utility: Find when GPTMD Curator V2 health is unknown/degraded, profile\-list output is being treated as runtime proof, or evidence\-gated event handling stalls\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+- `persistence/LESSONS-LEARNED.md`
+<!-- curatormd-v2:block-sha256:2ecd89222a115870d0d3b2c39fe78bf55f96320d297b8824ee4ccf3f0094d50d -->
+<!-- curatormd-v2:sde:55403b89f7d6ba14e4d9e1044d98aae478106ee6b3873361b38001160cee191a:end -->

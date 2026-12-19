@@ -31,6 +31,34 @@ function getApiBase(): string {
   return String(config.public.apiBase).replace(/\/$/, '')
 }
 
+const pendingSessionCreationStorageKey = 'gptmd:pending-session-creation-idempotency-key'
+
+function readPendingSessionCreationIdempotencyKey(): string | null {
+  try {
+    return globalThis.sessionStorage?.getItem(pendingSessionCreationStorageKey) ?? null
+  } catch {
+    return null
+  }
+}
+
+function savePendingSessionCreationIdempotencyKey(key: string): void {
+  try {
+    globalThis.sessionStorage?.setItem(pendingSessionCreationStorageKey, key)
+  } catch {
+    // The in-memory key still protects retries for this page when storage is unavailable.
+  }
+}
+
+function clearPendingSessionCreationIdempotencyKey(key: string): void {
+  try {
+    if (globalThis.sessionStorage?.getItem(pendingSessionCreationStorageKey) === key) {
+      globalThis.sessionStorage.removeItem(pendingSessionCreationStorageKey)
+    }
+  } catch {
+    // Storage is optional; successful session creation must not depend on clearing it.
+  }
+}
+
 export class BudgetGroupSelectionRequiredError extends Error {
   constructor(readonly groups: Array<{ code: string; name: string }>) {
     super('Choose one budget group for this session.')
@@ -39,13 +67,20 @@ export class BudgetGroupSelectionRequiredError extends Error {
 
 export function usePatientApi() {
   const auth = useGptmdAuth()
+  let pendingSessionCreationIdempotencyKey: string | null = null
 
   async function createSession(groupCode?: string): Promise<CreateSessionResult> {
+    const idempotencyKey = pendingSessionCreationIdempotencyKey ??=
+      readPendingSessionCreationIdempotencyKey() ?? crypto.randomUUID()
+    savePendingSessionCreationIdempotencyKey(idempotencyKey)
     let result: unknown
     try {
       result = await $fetch<unknown>(`${getApiBase()}/api/sessions`, {
         method: 'POST',
-        headers: await auth.accessHeaders(),
+        headers: {
+          ...await auth.accessHeaders(),
+          'Idempotency-Key': idempotencyKey
+        },
         ...(groupCode ? { body: { groupCode } } : {})
       })
     } catch (error) {
@@ -65,6 +100,8 @@ export function usePatientApi() {
       throw new Error('The session service returned an invalid session response.')
     }
 
+    pendingSessionCreationIdempotencyKey = null
+    clearPendingSessionCreationIdempotencyKey(idempotencyKey)
     return parsed.data
   }
 

@@ -54,7 +54,23 @@ command and in continuous integration.
 
 1. Work from the Git worktree root: `/home/eaglesvn/dockerz/gptmd`.
 2. Read `persistence/AGENTS.md`, then search the four persistence documents for the task terms.
-3. Use the `gptmd-coding` Hermes profile for agent-driven coding. Keep the Codex app-server runtime selected for implementation sessions.
+3. Use the `gptmd-coding-fresh` Hermes profile for GPTMD agent-driven coding. Keep the Codex app-server runtime selected for implementation sessions; retain `gptmd-coding` as the prior profile for rollback.
+
+## Configure Hermes stdio environment values
+
+For every stdio MCP server, make each value under `env` a string. Quote YAML
+scalars that could otherwise parse as booleans, numbers, or null:
+
+```yaml
+env:
+  FEATURE_FLAG: "false"
+  PORT: "8000"
+  OPTIONAL_VALUE: "null"
+```
+
+Do not use native YAML booleans, numbers, or null values in a stdio server's
+`env` mapping. Check the parsed profile configuration before retrying a server
+that Hermes rejected for an invalid environment value.
 
 ## Verify the Nuxt project
 
@@ -65,6 +81,49 @@ git status --short
 
 The check suite is authoritative for this starter. Its build fails on warnings
 or errors so new diagnostics cannot pass unnoticed.
+
+## Offload large archives to Google Drive
+
+Use the host's resumable Drive uploader for files larger than the connected
+Drive upload tool's 100 MiB limit. It sends 8 MiB chunks through the Drive API,
+supports shared drives, and checks the returned SHA-256 checksum and destination
+folder before reporting success.
+
+The configured destination is the shared folder `breathing-room`
+(`1NpHBqqGEePUN9qXzFKZr5aAOVrVsAgu7`) in project
+`gen-lang-client-0161781905`. Run:
+
+```bash
+~/.local/bin/drive-resumable-upload /absolute/path/to/archive
+```
+
+Use `--folder FOLDER_ID` to select another folder. The command prints the Drive
+file ID, size, checksum, parent, and link only after the remote checksum matches
+the local file. A small test upload was verified against this shared folder and
+then deleted; do not leave verification artifacts in the destination.
+
+The uploader reads Application Default Credentials from gcloud. Drive API is
+enabled in the project, and the local ADC authorization was granted with the
+`cloud-platform` and `drive` scopes because the target is an existing shared
+folder. Never copy credential JSON, access tokens, or OAuth callback values into
+this repository, logs, or chat. If authorization must be renewed, use the local
+Desktop OAuth client JSON with:
+
+```bash
+gcloud auth application-default login \
+  --client-id-file="/path/to/local/desktop-client.json" \
+  --scopes=https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/drive
+```
+
+That command replaces the ADC file. Before renewal, preserve the existing ADC
+file with mode `600` in a private local backup; never commit the backup.
+
+For cleanup, inventory files and identify active or open sessions first. Archive
+only closed files, inspect the uploader's successful result, and independently
+confirm remote size and checksum before deleting any local source or staging
+archive. Keep the current session local. Do not prune active Playwright, UV,
+Hermes, or other runtime caches solely because they are large; inspect use and
+open-file references first.
 
 ## Inspect CuratorMD safely
 
@@ -477,6 +536,15 @@ Supabase Auth identity, and GPTMD tenant authorization. Google documents that
 this error occurs when a request comes from outside the Cloud project's parent
 organization.
 
+**User type: External** describes the OAuth application's audience, not the
+Google account's type and not its GPTMD role. It is expected when allowing a
+personal Gmail test account. It does not create a Supabase Auth identity, claim
+a tenant invitation, or grant `customer_admin`; those require a completed
+OAuth callback followed by the verified-email invitation claim. If Google
+still returns `org_internal` after External is saved, verify the exact Cloud
+project and OAuth client ID used by the live Supabase Auth configuration
+before changing another setting.
+
 For the named personal Gmail test client, use Google Auth Platform > Audience:
 set **User type** to **External**, keep **Publishing status** at **Testing**,
 and add the exact account under **Test users**. Do not publish the app or add
@@ -629,6 +697,29 @@ their plan renewal; corporate included grants expire no later than 45 days
 after renewal; add-on grants expire within 365 days. The learner Account is
 read-only and may show only grants for the authenticated subject and selected
 workspace. Empty balances are expected until a trusted issuer exists.
+
+## Run billable Realtime voice verification safely
+
+`npm run verify:live-realtime-transcription` sends one generated synthetic
+speech sample through OpenAI Realtime plus a billable setup and patient turn.
+It requires explicit task authorization, uses a temporary PostgreSQL database,
+and selects an empty non-default Redis database. If the configured shared
+Redis has no empty database, do not flush or reuse a populated database. Start
+a disposable loopback-only Redis Stack on a free local port and pass its URL
+without changing `.env`:
+
+```bash
+GPTMD_LIVE_VERIFY_REDIS_URL=redis://127.0.0.1:<port>/0 npm run verify:live-realtime-transcription
+```
+
+The verifier selects an empty database inside that dedicated instance, drops
+its temporary PostgreSQL database, and clears only that selected disposable
+Redis database. Stop and remove the disposable Redis instance after the run.
+The override is validated to `redis://` or `rediss://` loopback hosts only.
+Never use production storage, learner recordings, or clinical text for this
+synthetic provider check. Record provider response status/request diagnostics
+without secrets, SDP, or transcript/audio content; successful synthetic
+transcription still does not prove physical microphone behavior.
 
 ## Make git:update wait for NVM and pause on the editable commit message
 

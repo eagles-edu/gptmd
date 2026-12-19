@@ -35,6 +35,9 @@
           </button>
         </div>
       </div>
+      <p class="settings-note">
+        This page configures voice presentation only. Patient communication traits must come from scenario-specific facts; legacy age/body-specific trait lists are ignored.
+      </p>
       <p class="status-message" role="status" aria-live="polite">{{ settingsMessage }}</p>
       <p v-if="hasDuplicatePrimaryVoices" class="validation-message" role="alert">
         Every portrait variant needs a distinct primary voice before approval.
@@ -43,7 +46,7 @@
       <section v-for="variant in settings.variants" :key="variant.variantKey" class="variant-row" :aria-labelledby="`title-${variant.variantKey}`">
         <div class="variant-heading">
           <h2 :id="`title-${variant.variantKey}`">{{ variant.variantKey }}</h2>
-          <span class="profile-ids">{{ variant.voiceProfileId }} · {{ variant.variabilityProfileId }}</span>
+          <span class="profile-ids">{{ variant.voiceProfileId }}</span>
         </div>
 
         <div class="profile-grid">
@@ -90,19 +93,6 @@
             </button>
           </fieldset>
 
-          <fieldset class="variability-fields">
-            <legend>Communication variability</legend>
-            <label v-for="trait in variabilityTraits" :key="trait.key" :for="`${trait.key}-${variant.variantKey}`">
-              {{ trait.label }}
-              <textarea
-                :id="`${trait.key}-${variant.variantKey}`"
-                :value="variant.variability[trait.key].allowedValues.join('\n')"
-                rows="3"
-                maxlength="2400"
-                @input="setAllowedValues(variant, trait.key, $event)"
-              />
-            </label>
-          </fieldset>
         </div>
       </section>
     </template>
@@ -130,14 +120,6 @@ const variantKeys: VariantKey[] = [
   '3039-heavy', '4049-average', '4049-heavy', '5059-average', '5059-heavy'
 ]
 const openAiVoices = ['alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer', 'verse', 'marin', 'cedar']
-const variabilityTraits: Array<{ key: TraitKey; label: string }> = [
-  { key: 'mood', label: 'Mood' },
-  { key: 'maturity', label: 'Maturity' },
-  { key: 'verbosity', label: 'Verbosity' },
-  { key: 'educationLevel', label: 'Health-literacy level' },
-  { key: 'willingnessToDisclose', label: 'Willingness to disclose' }
-]
-
 function emptySettings(): VariantSettingsDocument {
   return {
     schemaVersion: 1,
@@ -184,18 +166,12 @@ const canApprove = computed(() => !hasDuplicatePrimaryVoices.value && settings.v
     openAiVoices.includes(variant.voice.voiceId ?? '') && variant.voice.locale === 'en' &&
     variant.voice.rate === null && variant.voice.pitch === null && variant.voice.volume === null)) &&
   voices.value.some((voice) => voice.voiceURI === variant.voice.fallbackVoiceId) &&
-  Boolean(variant.voice.fallbackVoiceId) &&
-  variabilityTraits.every((trait) => variant.variability[trait.key].allowedValues.length > 0)
+  Boolean(variant.voice.fallbackVoiceId)
 ))
 
 function refreshVoices(): void {
   if (typeof window === 'undefined' || !window.speechSynthesis) return
   voices.value = window.speechSynthesis.getVoices().map(({ name, lang, voiceURI }) => ({ name, lang, voiceURI }))
-}
-
-function setAllowedValues(variant: VariantSettings, trait: TraitKey, event: Event): void {
-  variant.variability[trait].allowedValues = (event.target as HTMLTextAreaElement).value
-    .split('\n').map((value) => value.trim()).filter(Boolean).slice(0, 20)
 }
 
 function syncVoiceLocale(variant: VariantSettings): void {
@@ -300,7 +276,7 @@ async function saveSettings(status: 'draft' | 'approved'): Promise<void> {
     settingsMessage.value = statusCode === 409
       ? 'Settings changed in another session. Reload before saving again.'
       : status === 'approved'
-        ? 'Approval was not saved. Complete every voice profile and variability value first.'
+        ? 'Approval was not saved. Complete every supported voice profile first.'
         : 'Draft was not saved. Check the settings and try again.'
   } finally {
     saving.value = false
@@ -309,7 +285,7 @@ async function saveSettings(status: 'draft' | 'approved'): Promise<void> {
 }
 
 async function approveSettings(): Promise<void> {
-  if (!window.confirm('Approve all ten voice and variability profiles for this workspace?')) return
+  if (!window.confirm('Approve all ten portrait voice profiles for this workspace?')) return
   await saveSettings('approved')
 }
 
@@ -399,6 +375,11 @@ h2 {
 
 .settings-toolbar p {
   margin: .35rem 0 0;
+  color: #53616c;
+}
+
+.settings-note {
+  margin: 0 0 1rem;
   color: #53616c;
 }
 

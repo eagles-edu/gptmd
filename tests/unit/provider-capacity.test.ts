@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   BoundedProviderCapacity,
   ProviderCapacityFullError,
-  ProviderCapacityTimeoutError
+  ProviderCapacityTimeoutError,
+  ProviderCapacityUnavailableError
 } from '../../services/api/src/provider-capacity.ts'
+import type { ProviderCapacityAdmissionStore } from '../../services/api/src/provider-capacity-store.ts'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -100,5 +102,84 @@ describe('bounded provider capacity', () => {
     await expect(capacity.run('interactive', async () => { throw providerFailure }, vi.fn()))
       .rejects.toBe(providerFailure)
     await expect(capacity.run('interactive', async () => 'recovered', vi.fn())).resolves.toBe('recovered')
+  })
+
+  it('shares one provider limit across independent API capacity managers', async () => {
+    const leases = new Map<string, 'interactive' | 'setup'>()
+    let nextLease = 0
+    const shared = {
+      tryAcquire: vi.fn(async (lane, limits) => {
+        const setupCount = [...leases.values()].filter((value) => value === 'setup').length
+        if (leases.size >= limits.maxConcurrent ||
+            (lane === 'setup' && setupCount >= limits.maxConcurrent - limits.reservedInteractive)) {
+          return null
+        }
+        nextLease += 1
+        const leaseId = `lease-${nextLease}`
+        leases.set(leaseId, lane)
+        return leaseId
+      }),
+      release: vi.fn(async (leaseId) => { leases.delete(leaseId) })
+    } satisfies ProviderCapacityAdmissionStore
+    const sharedLimits = { ...limits, maxConcurrent: 1, reservedInteractive: 0 }
+    const apiOne = new BoundedProviderCapacity(sharedLimits, undefined, shared)
+    const apiTwo = new BoundedProviderCapacity(sharedLimits, undefined, shared)
+    const first = deferred<string>()
+    const firstTask = vi.fn(() => first.promise)
+    const secondTask = vi.fn(async () => 'replica-two')
+
+    const firstResult = apiOne.run('interactive', firstTask, vi.fn())
+    await vi.waitFor(() => expect(firstTask).toHaveBeenCalledOnce())
+    const secondResult = apiTwo.run('interactive', secondTask, vi.fn())
+    await new Promise((resolve) => setTimeout(resolve, 75))
+    expect(secondTask).not.toHaveBeenCalled()
+    expect(leases.size).toBe(1)
+
+    first.resolve('replica-one')
+    await expect(firstResult).resolves.toBe('replica-one')
+    await expect(secondResult).resolves.toBe('replica-two')
+    expect(shared.tryAcquire).toHaveBeenCalled()
+    expect(shared.release).toHaveBeenCalledTimes(2)
+    expect(leases.size).toBe(0)
+  })
+
+  it('fails closed when shared admission cannot be reached', async () => {
+    const store: ProviderCapacityAdmissionStore = {
+      tryAcquire: vi.fn(async () => { throw new Error('redis unavailable') }),
+      release: vi.fn(async () => {})
+    }
+    const capacity = new BoundedProviderCapacity(limits, undefined, store)
+    const task = vi.fn(async () => 'must-not-run')
+
+    await expect(capacity.run('setup', task, vi.fn())).rejects.toBeInstanceOf(ProviderCapacityUnavailableError)
+    expect(task).not.toHaveBeenCalled()
+    expect(store.release).not.toHaveBeenCalled()
+  })
+
+  it('keeps the local scheduler moving when a lease release reply stalls', async () => {
+    const releaseReply = deferred<undefined>()
+    let leaseHeld = false
+    const store: ProviderCapacityAdmissionStore = {
+      tryAcquire: vi.fn(async () => {
+        if (leaseHeld) return null
+        leaseHeld = true
+        return 'shared-lease'
+      }),
+      release: vi.fn(() => {
+        leaseHeld = false
+        return releaseReply.promise
+      })
+    }
+    const capacity = new BoundedProviderCapacity({
+      ...limits,
+      maxConcurrent: 1,
+      reservedInteractive: 0,
+      maxQueuedInteractive: 1
+    }, undefined, store)
+
+    await expect(capacity.run('interactive', async () => 'first', vi.fn())).resolves.toBe('first')
+    await expect(capacity.run('interactive', async () => 'second', vi.fn())).resolves.toBe('second')
+    expect(store.release).toHaveBeenCalledTimes(2)
+    releaseReply.resolve(undefined)
   })
 })

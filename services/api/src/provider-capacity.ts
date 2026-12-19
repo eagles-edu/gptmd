@@ -1,3 +1,5 @@
+import type { ProviderCapacityAdmissionStore } from './provider-capacity-store.ts'
+
 export type ProviderWorkLane = 'interactive' | 'setup'
 
 export type ProviderCapacityLimits = {
@@ -18,6 +20,9 @@ export const DEFAULT_PROVIDER_CAPACITY_LIMITS: ProviderCapacityLimits = {
   setupWaitTimeoutMs: 15_000
 }
 
+export const DEFAULT_PROVIDER_CAPACITY_LEASE_MS = 360_000
+const SHARED_CAPACITY_POLL_INTERVAL_MS = 50
+
 export class ProviderCapacityFullError extends Error {
   constructor(readonly lane: ProviderWorkLane) {
     super(`${lane === 'interactive' ? 'Interactive' : 'Setup'} provider capacity is full`)
@@ -29,6 +34,13 @@ export class ProviderCapacityTimeoutError extends Error {
   constructor(readonly lane: ProviderWorkLane) {
     super(`${lane === 'interactive' ? 'Interactive' : 'Setup'} provider capacity wait timed out`)
     this.name = 'ProviderCapacityTimeoutError'
+  }
+}
+
+export class ProviderCapacityUnavailableError extends Error {
+  constructor(readonly lane: ProviderWorkLane) {
+    super(`${lane === 'interactive' ? 'Interactive' : 'Setup'} shared provider capacity is unavailable`)
+    this.name = 'ProviderCapacityUnavailableError'
   }
 }
 
@@ -50,7 +62,9 @@ export class BoundedProviderCapacity {
 
   constructor(
     readonly limits: ProviderCapacityLimits = DEFAULT_PROVIDER_CAPACITY_LIMITS,
-    private readonly now: () => number = () => performance.now()
+    private readonly now: () => number = () => performance.now(),
+    private readonly admissionStore: ProviderCapacityAdmissionStore | null = null,
+    private readonly leaseDurationMs = DEFAULT_PROVIDER_CAPACITY_LEASE_MS
   ) {
     if (!Number.isInteger(limits.maxConcurrent) || limits.maxConcurrent < 1) {
       throw new Error('Provider maxConcurrent must be a positive integer')
@@ -66,6 +80,9 @@ export class BoundedProviderCapacity {
     if (!Number.isInteger(limits.interactiveWaitTimeoutMs) || limits.interactiveWaitTimeoutMs < 1 ||
         !Number.isInteger(limits.setupWaitTimeoutMs) || limits.setupWaitTimeoutMs < 1) {
       throw new Error('Provider wait timeouts must be positive integers')
+    }
+    if (!Number.isSafeInteger(leaseDurationMs) || leaseDurationMs < 1_000) {
+      throw new Error('Provider capacity lease duration must be at least one second')
     }
   }
 
@@ -136,17 +153,55 @@ export class BoundedProviderCapacity {
 
   private start(job: CapacityJob): void {
     if (job.timer) clearTimeout(job.timer)
-    this.reportWait(job.onWaitMeasured, Math.max(0, this.now() - job.enqueuedAt))
     this.active += 1
     if (job.lane === 'setup') this.activeSetup += 1
-    void Promise.resolve()
-      .then(job.task)
-      .then(job.resolve, job.reject)
-      .finally(() => {
-        this.active -= 1
-        if (job.lane === 'setup') this.activeSetup -= 1
-        this.pump()
-      })
+    void this.execute(job)
+  }
+
+  private async execute(job: CapacityJob): Promise<void> {
+    let leaseId: string | null = null
+    try {
+      if (this.admissionStore) leaseId = await this.acquireSharedLease(job)
+      this.reportWait(job.onWaitMeasured, Math.max(0, this.now() - job.enqueuedAt))
+      job.resolve(await job.task())
+    } catch (error) {
+      job.reject(error)
+    } finally {
+      if (leaseId && this.admissionStore) {
+        void this.admissionStore.release(leaseId).catch(() => {
+          // The lease expires in Redis if a release is lost during a failure.
+        })
+      }
+      this.active -= 1
+      if (job.lane === 'setup') this.activeSetup -= 1
+      this.pump()
+    }
+  }
+
+  private async acquireSharedLease(job: CapacityJob): Promise<string> {
+    const timeoutMs = job.lane === 'interactive'
+      ? this.limits.interactiveWaitTimeoutMs
+      : this.limits.setupWaitTimeoutMs
+    const deadline = job.enqueuedAt + timeoutMs
+    while (true) {
+      let leaseId: string | null
+      try {
+        leaseId = await this.admissionStore!.tryAcquire(
+          job.lane,
+          this.limits,
+          this.leaseDurationMs
+        )
+      } catch {
+        throw new ProviderCapacityUnavailableError(job.lane)
+      }
+      if (leaseId) return leaseId
+      const remainingMs = deadline - this.now()
+      if (remainingMs <= 0) throw new ProviderCapacityTimeoutError(job.lane)
+      await new Promise((resolve) => setTimeout(
+        resolve,
+        Math.min(SHARED_CAPACITY_POLL_INTERVAL_MS, remainingMs)
+      ))
+    }
   }
 
   private reportWait(onWaitMeasured: (waitMs: number) => void, waitMs: number): void {

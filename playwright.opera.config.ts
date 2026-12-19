@@ -30,7 +30,7 @@ export default defineConfig({
     }
   },
   webServer: {
-    command: 'env -u NO_COLOR NUXT_PUBLIC_SUPABASE_URL=https://localhost:3005 NUXT_PUBLIC_SUPABASE_KEY=test-publishable-key node scripts/playwright-https-server.mjs 3001 3011',
+    command: 'env -u NO_COLOR NUXT_PUBLIC_SUPABASE_URL=https://localhost:3005 NUXT_PUBLIC_SUPABASE_KEY=test-publishable-key NUXT_API_INTERNAL_BASE=https://localhost:3001 node scripts/playwright-https-server.mjs 3001 3011',
     reuseExistingServer: false,
     ignoreHTTPSErrors: true,
     url: 'https://localhost:3001'

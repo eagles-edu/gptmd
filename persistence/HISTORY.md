@@ -1,5 +1,29 @@
 # Architectural and operational decisions
 
+## 2026-12-19 - Prepare opt-in live API replica activation
+
+**Beginning - trigger and context:** Local phase-two acceptance now proved that separate API processes share Redis and PostgreSQL through an isolated round-robin ingress. The live test host still runs one API process on port 4100 and sends Nginx traffic directly to it; q11 requires deployed replica and load evidence.
+
+**Middle - decisions and work:** Added an explicit root-run `configure:live-scaleout` command, a loopback-only replica unit on port 4101, an Nginx upstream for ports 4100 and 4101, and a loopback-only readiness endpoint that reports the selected backend only to local callers. Provisioning verifies the existing API, starts and waits for the replica before switching Nginx, validates and reloads Nginx, and restores previous configuration on failure. Future releases restart the primary and replica sequentially and wait for each readiness check; the restricted operations surface includes the replica only when its unit is installed. The change remains opt-in and was not activated on the host.
+
+**End - outcome and verification:** `npm run check` completed with 548 unit tests, 72 desktop browser tests, 54 encounter-preflight passes with 2 expected skips, 10 mobile-viewer tests, 1 viewer-tool test, lint, style/HTML validation, type/config checks, API/schema/diagram checks, and warning-free production/E2E builds. After the final Nginx header-inheritance adjustment, the focused live-deployment suite passed all 17 tests and the upstream/locations passed syntax validation in an isolated temporary Nginx config. `systemd-analyze verify` exited 0 for the replica unit and printed existing warnings for unrelated `lshttpd.service`. Fresh live-host reads still show one active API on 4100, no replica unit, and Nginx proxying to 4100. The PR remains untouched and the local follow-up remains uncommitted. Keep q03 and q11 open for deployed acceptance; q11 also needs setup/turn switching, saturation, Redis-loss, and restart evidence.
+
+**Future utility:** Provides a reviewable, reversible activation path and prevents an API release from leaving an installed second replica on the prior release.
+
+**Project impact:** Observed: local deployment controls and diagnostics are prepared and tested. No live topology, availability, load, or learner behavior changed or was verified.
+
+## 2026-12-19 - Verify API process switching in an isolated scale-out topology
+
+**Beginning - trigger and context:** The shared Redis provider-admission implementation had only been exercised through API app instances in one process. Checklist nodes `q03` and `q11` require stronger evidence that separately running API processes share state and provider limits.
+
+**Middle - decisions and work:** Extended `npm run verify:phase2` to launch a second API OS process using the normal production service-client wiring, but with disposable PostgreSQL, an isolated loopback Redis database, a local JWKS endpoint, and a local OpenAI mock that prevents external provider traffic. A temporary loopback round-robin HTTP ingress routes authenticated requests across that process and the verifier's Express API. The acceptance creates one session across alternating processes, restarts the child process and replays the same idempotency key, then saturates all shared provider leases and submits setup through the child API.
+
+**End - outcome and verification:** The isolated phase-two verifier passed. Requests switched across both API processes; session creation remained idempotent after switching and process restart; saturated setup returned HTTP 503 without contacting the provider mock; and the setup failure audit persisted through the event worker. `npm run check` then passed lint, 543 unit tests, the API/schema/diagram checks, warning-free builds, 72 desktop browser tests, 54 preflight passes with 2 expected skips, 10 mobile-viewer tests, and the viewer-tool test. The run used a disposable PostgreSQL database and temporary Redis Stack, both cleaned after verification. The later 60-turn local workload had state/event commit p50/p95/max of 0.771/1.709/8.911 ms (1 of 60 at or above 5 ms) and audit enqueue p50/p95/max of 1.199/2.554/3.918 ms (0 of 60 at or above 5 ms). Keep `q03`, `q11`, and `q16` open: this temporary ingress is not the deployed proxy, and production replica/load, Redis-loss, turn-switching, and stable sub-5-ms evidence remain outstanding.
+
+**Future utility:** Provides repeatable local process-boundary coverage before requesting any live test-host topology change.
+
+**Project impact:** Observed: Redis-backed coordination, idempotent session creation, provider saturation handling, and restart recovery work across local API processes on disposable backing services. No production availability, performance, or clinical behavior was verified.
+
 ## 2026-10-16 - Deploy system-admin-only patient variant controls
 
 **Beginning - trigger and context:** The project policy assigns model voice and
@@ -924,3 +948,623 @@ callback or broaden the CRS exclusion for that separate gate.
 **Future utility:** Keep live retention gates open until an authorized signed-in learner performs an opted-in session and the artifact, ownership, download event, and exact expiry cleanup are checked on the target runtime.
 
 **Project impact:** Observed: disposable integration evidence now covers the current text archive lifecycle, and the API has regression coverage for the patient-audio consent/storage boundary. Expected: prevents unconsented generated patient audio from entering a session archive. No live learner audio was recorded.
+
+## 2026-10-17 - Verify consented two-sided audio archive end to end
+
+**Beginning - trigger and context:** The phase-2 archive verifier still exercised only text downloads, leaving the newly implemented consented ZIP path without an end-to-end check across Express, PostgreSQL, the worker, and authenticated download.
+
+**Middle - decisions and work:** Extended `scripts/verify-phase2-session-history.mjs` to assert that learner audio upload is denied before consent, record explicit two-sided consent through Express, upload deterministic synthetic learner bytes through the authenticated route, and store synthetic patient MP3 against the accepted turn in disposable PostgreSQL. The verifier now unpacks the worker-produced ZIP and validates the learner-safe transcript, manifest, speaker paths/content types/chunk counts, exact audio bytes, private response headers, transferred ZIP byte count, and terminal+72-hour metadata. Patient synthesis is intentionally not invoked, so this checks archive/storage wiring without a provider request or speech quota.
+
+**End - outcome and verification:** `npm run verify:phase2` passed against its disposable PostgreSQL database and a loopback-only Redis Stack on port 16379 with `appendfsync=everysec`. Its captured structured result is `/tmp/gptmd-phase2-two-sided-audio-20261017-final.log`; the verifier dropped its database and the Redis container was stopped and removed. The final `npm run check` passed with 463 unit tests, 63 desktop browser tests, 44 preflight cases, 10 mobile-viewer cases, and one viewer-tool test, plus lint, types, API, schema, diagram, and warning-free build checks. The active mirror was not changed. Real audio quality, live learner consent/upload/download, and live 72-hour expiry/cleanup remain unverified; keep `b03`-`b05`, `b07`-`b09`, and `v09` open.
+
+**Future utility:** Reuse the isolated verifier for the private archive contract while reserving real-browser and live-retention checks for explicitly authorized, consented learner sessions.
+
+**Project impact:** Observed: the isolated test proves the current two-sided archive path preserves both exact synthetic recordings and records exact ZIP transfer bytes after a PostgreSQL artifact-write retry. It does not establish live user recording, playback quality, or retention cleanup.
+
+## 2026-10-17 - Sync verified GPTMD release to the OBGYN mirror
+
+**Beginning - trigger and context:** The user requested that the verified GPTMD work be synchronized to the live OBGYN mirror after the archive-verifier and deploy-timeout changes had passed local checks.
+
+**Middle - decisions and work:** Ran the guarded `npm run deploy:live` workflow, which reruns OAuth and browser preflights, syncs allowlisted artifacts, applies only unapplied migrations, installs API runtime dependencies with the new bounded timeout, atomically switches the release symlink, restarts the three GPTMD services, and checks readiness. Kept Google OAuth sign-in and live audio/archive claims separate from route-start and infrastructure checks.
+
+**End - outcome and verification:** Deployment activated release `2026-10-17T102331611Z`. A fresh `npm run check` passed with 463 unit tests, 63 desktop browser tests, 44 encounter-preflight cases, 10 mobile-viewer cases, and one viewer-tool test, plus lint, type, API, schema, diagram, and warning-free production-build checks. Post-deploy verification confirmed all three services active, API dependencies ready, public home HTTP 200, and successful `npm run verify:live-oauth` and `npm run verify:live-browser`. The release-tree scan found no ownership mismatches, group/other-writable paths, environment files, PEM files, or key files. Automated OAuth checks verify the start redirect only; no completed Google sign-in, learner audio session, archive download, or live retention cleanup was established.
+
+**Future utility:** Use the release identifier and deployment evidence in `docs/live-test-deployment.md` as the current mirror baseline; retain the explicit external-identity and live archive gates.
+
+**Project impact:** Observed: the current source artifacts are active on the OBGYN mirror and the guarded post-deploy checks pass. User sign-in and live learner archive behavior remain unverified.
+
+## 2026-10-17 - Add scenario-setup provider failover and sync to mirror
+
+**Beginning - trigger and context:** The selected Claude Haiku 5.5 fallback already covered patient turns, but scenario creation still depended on OpenAI. The goal was to extend the same availability-only failover boundary to setup, preserve one provider identity for the whole encounter, verify it against disposable data, and synchronize the result to the OBGYN mirror.
+
+**Middle - decisions and work:** Added a shared canonical scenario prompt builder used by OpenAI and Anthropic, including the current educator catalog, JSON schema, version pins, and scenario seed. OpenAI setup Conversation failures are classified separately from token-budget exhaustion and invalid output; only availability failures invoke the Anthropic adapter. Added migration 045 to pin `openai` or `anthropic` in the immutable scenario/session identity and allow a null OpenAI Conversation reference for Anthropic sessions. The first turn uses the pinned setup provider, and usage remains provider-attributed. Extended regression coverage for fallback boundaries, identity mismatch, nullable Anthropic identity, migration ordering, and native token reservation/settlement. Updated the phase verifier to exercise Anthropic setup persistence and its first turn directly through the real session store, avoiding a second synthetic provider-budget charge.
+
+**End - outcome and verification:** Focused unit tests passed. The captured `npm run verify:phase2` result is `/tmp/gptmd-phase2-anthropic-provider-pin-20261017.log`; migration 045 applied in its disposable PostgreSQL database, Redis used an isolated loopback container with `appendfsync=everysec`, provider identity and first-turn pinning verified, and the disposable Redis container was removed. `npm run check` passed with 471 unit tests, 63 desktop browser tests, 44 preflight cases, 10 mobile-viewer cases, and one viewer-tool case, with lint, type, API, schema, diagram, and production-build gates passing. `npm run deploy:live` applied migration 045 and activated `2026-10-17T104943689Z`; all three services are active, API readiness and public home returned HTTP 200, and fresh OAuth/browser probes passed. No live OpenAI outage or learner session was induced, and no clinical prompt was sent to Anthropic.
+
+**Future utility:** Keep the live failure/recovery, privacy/operational review, clinical-quality evaluation, and signed-in learner checks open. A direct upstream smoke and deterministic local fallback tests do not establish production outage recovery.
+
+**Project impact:** Observed: scenario setup and patient turns now share the selected provider identity, and the mirror includes the migration and adapters. Local disposable persistence, provider usage attribution, and browser/deployment health passed; real live failover behavior remains unverified.
+
+## 2026-10-17 - Separate OAuth app audience from VinMed admin membership
+
+**Beginning - trigger and context:** The user reported the Google OAuth User type as External and questioned the apparent discrepancy with the VinMed account. The project needs to distinguish Google's app audience, Supabase Auth identity creation, invitation claim, and GPTMD customer-admin authorization.
+
+**Middle - decisions and work:** Clarified in the SOP and modernization checklist that External is the OAuth application's audience; it is not an individual account classification or GPTMD role. A personal Gmail address can be an External test account, but the audience setting itself neither creates an Auth identity nor activates an invited tenant role. Read the Chrome profile catalog without inspecting cookies or storage; only onlineadmin and scsstx profiles are present, with no saved Ayeya profile, so no alternate sign-in flow or TinyFish context was started. Queried the separate Supabase Auth database and the live GPTMD tenant database read-only.
+
+**End - outcome and verification:** The Auth query returned zero active users for `ayeyamsam@gmail.com`. The live VinMed invitation remains pending for `customer_admin`, has no accepted subject or active customer-admin membership, and the tenant's session/Responses entitlements remain disabled. The External audience was reported by the user but was not independently inspected in Google Cloud Console; if `org_internal` still recurs, verify that the live Supabase Google client ID and saved External audience belong to the same Cloud project. `git diff --check` passed; no database, OAuth, or tenant setting was changed.
+
+**Future utility:** Keep Google audience, Auth identity, verified-email invitation claim, GPTMD membership, and tenant capability state as separate verification gates. Do not restart a completed sign-in in another profile or treat an OAuth redirect as account provisioning.
+
+**Project impact:** Observed: the supposed discrepancy is a layer distinction, and the exact current live state is still pending invitation with no Auth identity. The VinMed admin workspace is not active; activation requires the invited account's completed OAuth callback and claim flow.
+
+## 2026-10-17 - Publish the English history-taking prompt library
+
+**Beginning - trigger and context:** The approved English interview and examination corpus was ready to support clinician communication practice, but `/history-taking` was only an overview page and had no searchable prompt catalog.
+
+**Middle - decisions and work:** Added a deterministic Markdown parser that extracts quoted patient-facing prompts with section paths, practice-type labels, stable IDs, source SHA-256, and explicit `not_recorded` reference-audio metadata. Added a generated JSON catalog, a consistency command included in `npm run check`, a searchable and type-filtered public prompt library, and regression/browser tests. The UI does not imply recordings or collect learner recordings or scores.
+
+**End - outcome and verification:** `npm run check` passed with 473 unit tests, 66 desktop browser tests, 44 preflight tests, 10 mobile-viewer cases, and one viewer-tool case. Release `2026-10-17T112926302Z` is active on the OBGYN mirror. Live Chromium returned HTTP 200 for `/history-taking`, rendered 510 prompts, filtered a known prompt to one result, and had no page errors. Release owner/mode, service, readiness, OAuth, and browser-route checks passed. Reference audio, learner recordings, side-by-side comparison, and periodic AI scoring remain unimplemented; no speaking-practice checklist node is complete from this work.
+
+**Future utility:** Build the educator-approved reference recording and consented learner attempt workflow as separate work, then verify comparison and any periodic AI scoring without conflating catalog availability with audio functionality.
+
+**Project impact:** Observed: the OBGYN mirror exposes a deterministic, searchable catalog of 510 educator-corpus English prompts. Audio-based practice, recording, comparison feedback, and AI evaluation are not yet available.
+
+## 2026-10-17 - Reverify and sync GPTMD to the OBGYN mirror
+
+**Beginning - trigger and context:** The user explicitly requested that the current GPTMD work be synchronized to the OBGYN mirror. The checkout contained a large preserved dirty worktree, so deployment needed to pass the repository's full gate and use the guarded allowlisted release procedure.
+
+**Middle - decisions and work:** Read the persistence and deployment procedures, inspected the existing worktree without staging or committing, and ran `npm run check`. After it passed, ran `npm run deploy:live`; the script reran origin/public OAuth and browser preflights, synchronized the staged web/API artifacts, applied any pending migrations, atomically activated the release, restarted the web/API/worker services, and checked loopback readiness. Then ran the OAuth and browser verifiers and a real Chromium interaction against the live prompt catalog. Audited release ownership, write modes, and secret-looking filenames.
+
+**End - outcome and verification:** `npm run check` passed with 473 unit tests, 66 desktop browser tests, 44 encounter-preflight tests, 10 mobile-viewer tests, and one viewer-tool test, along with lint, type, catalog, API, schema, diagram, and warning-free production-build checks. Release `2026-10-17T114228182Z` is active. Origin/public OAuth checks and Chromium home/OAuth checks passed. The live `/history-taking` route returned HTTP 200, displayed 510/510 prompts, filtered a known prompt to 1/510, and produced zero browser console/page errors. All three services are active as `eaglesvn:eaglesvn`; `/readyz` reports Redis, PostgreSQL, OpenAI, and auth ready. The release scan found no owner/group mismatches, group/other-writable paths, or environment/PEM/key files. No changes were staged or committed. OAuth start does not prove a completed sign-in; live learner audio, 72-hour archive retention, and real provider-outage recovery remain unverified.
+
+**Future utility:** Use release `2026-10-17T114228182Z` as the current mirror baseline and preserve the remaining signed-in learner, audio/archive, and provider-recovery gates.
+
+**Project impact:** Observed: the verified local code is active on the OBGYN mirror and the route-level live catalog check passes. No completed OAuth callback or live learner session was established.
+
+## 2026-10-17 - Capture Realtime verification and sync current work
+
+**Beginning - trigger and context:** The modernization pass needed an unambiguous billable live voice result and the user requested that the current work be synchronized to the OBGYN mirror. The first verifier attempt could not safely use the populated shared Redis instance, so no shared database was flushed or reused.
+
+**Middle - decisions and work:** Added a validated loopback-only Redis URL override for live verification and seeded a synthetic private token grant only in the verifier's disposable PostgreSQL database. Added focused tests for the override and grant fixture, and documented the safe procedure in the SOP. Ran the full `npm run check`, then captured `npm run verify:live-realtime-transcription` against disposable loopback Redis and temporary PostgreSQL. The provider-backed setup returned HTTP 503 during learner-safe readiness validation, before Realtime call creation or patient-turn acceptance; cleanup recorded zero provider Conversation and audio-call failures. The disposable database and Redis instance were removed. Kept checklist `i07` open and did not describe this as successful voice verification.
+
+**End - outcome and verification:** The full check passed with 481 unit tests, 66 desktop browser tests, 44 encounter-preflight tests, 10 mobile-viewer tests, and one viewer-tool test, along with lint, type, catalog, API, schema, diagram, and production-build checks. Guarded `npm run deploy:live` activated release `2026-10-17T120730561Z`. Fresh OAuth and Chromium browser checks passed. All three services are active; API `/readyz` and public home returned HTTP 200. The active release has zero owner/group mismatches, group/other-writable paths, or environment/PEM/key files. The microphone capture device remains unavailable, and successful live Realtime transcription is still unverified. No changes were staged or committed.
+
+**Future utility:** Diagnose the provider setup HTTP 503 from sanitized server/provider diagnostics and retry only after identifying a concrete corrective action. Keep live STT and physical microphone proof as separate `i07` gates.
+
+**Project impact:** Observed: the current verified source release, including migration 045, is active on the OBGYN mirror with healthy services and passing OAuth/browser probes. The isolated live voice attempt failed at setup and did not establish Realtime transcription.
+
+## 2026-10-17 - Repair conversation token counting and sync the mirror
+
+**Beginning - trigger and context:** The user asked to continue GPTMD modernization and synchronize the current work to the OBGYN mirror. The previous captured Realtime verifier had stopped during setup, while local source changes included a token-counting adjustment intended to avoid locking an active Responses Conversation.
+
+**Middle - decisions and work:** Reviewed the preserved dirty checkout and project procedures. Changed the conversation input-token counter to list prior provider conversation items and send them statelessly to the token-count endpoint, preserving context without attaching the active Conversation. Added focused regression coverage and adjusted the Firefox patient-variant browser assertion to wait for the complete ordered ten-profile dataset and loaded revision. Ran the full project check and captured a live synthetic-audio verification against isolated temporary PostgreSQL and disposable loopback Redis. The live request reached OpenAI Realtime call creation but received plain-text HTTP 500 from Cloudflare (Ray `a4bf77ec49128607-HKG`); GPTMD returned HTTP 503. No call ID, transcript, usage event, or patient turn was created; cleanup deleted one provider Conversation with zero audio-call cleanup failures. Verified current official transcription documentation and the aggregate OpenAI status page, then ran the guarded mirror deploy and fresh OAuth/browser checks. Audited the active release tree and service state. No photos were generated; no changes were staged or committed.
+
+**End - outcome and verification:** `npm run check` passed with 487 unit tests, 66 desktop browser tests, 44 encounter-preflight tests, 10 mobile-viewer tests, and one viewer-tool test; lint, type, catalog, API, schema, diagram, and warning-free production build checks passed. Release `2026-10-17T125848659Z` is active on the OBGYN mirror. Post-deploy origin/public OAuth and Chromium browser checks passed; all three services are active, loopback web, `/readyz`, and public home returned HTTP 200, and readiness reports Redis/PostgreSQL/OpenAI/auth configured. The 9,292-path release has no ownership/mode violations or secret-looking files. Live Realtime transcription and physical microphone capture remain unverified; checklist `i07` stays open. The temporary Redis test container is being removed after verification.
+
+**Future utility:** Keep the Conversation lock regression covered and use the captured Cloudflare Ray to ask OpenAI support for request-level investigation if Realtime call creation continues to return generic 500 responses. Do not treat provider status-page health or successful mirror deployment as evidence of live transcription.
+
+**Project impact:** Observed: the conversation lock is avoided in source tests and a fully checked release is active on the mirror; this specific live Realtime attempt did not establish audio transcription.
+
+<!-- curatormd-v2:sde:a20b0ac3ba36f54affa1155f585544b5ce19c1f378d345a031fd4cce576a97b9:start -->
+### Connect GPTMD’s gptmd\-coding Hermes profile to its existing CuratorMD V2 registration \(SDE candidate 7e433367\-7e1e\-55c2\-a1d3\-2b9fcf1c7e1d\)
+
+- SDE: `7e433367-7e1e-55c2-a1d3-2b9fcf1c7e1d`
+- Significance: 3 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-12T11:39:41+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `b8263e1117d04a07b4d454c41c3dfd44`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `5f424ff80bb61fbf377ab63fd2141d3d92dc3860d4f4267d217133c871322224`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `8e64bd2fe92f0eddc7814c7a4e0a053a1edead00df4dad50a367209f266b6c80`
+- Supporting facts SHA-256: `5303f9ee556487965a4975e63c2c8b08418c9e8d44c6dc1183a36fbe0ba02e27`
+- Evidence state SHA-256: `dd9ff0cef85d8d0be82f906d3e4a9e2607d7e90fc6087c786efb0065011b4b96`
+- Destination baseline SHA-256: `3cc8b34e14cfe3ec19539a7ce6139453cfa85b41cab69cf85daa9b17c78fa7a0`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-11-25T17:39:24+07:00`
+- Successfully completed: `unknown`
+- Problem / plan task: Connect GPTMD’s gptmd\-coding Hermes profile to its existing CuratorMD V2 registration and retire only its active CuratorMD V1 entrypoints\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-12T11:39:41+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Owner\-reported outcome \(unverified\): Nov 13\-Dec 11 \(dev\-end date unverified\): I treated config/profile checks as GPTMD runtime proof; reused health across repos; mixed consumer settings with Curator system docs; used invalid disabled\-server config \(Codex: invalid transport\)\. Direct Codex MCP lacked Hermes trust, distinct from rejected fact\-write\. Alias/context fixes and source tests were mistaken for installed\-runtime adoption; an early goal\_finish/SDE claimed completion with gates open\. Event cursor/order and durable receipt went unchecked\. Repairs: scoped routing, gptmd\-coding\-fresh, matching curatormd\_v2 hook, user\-bus env to bridge, removed default purge\-retry, installed 0\.1\.71\. Today health is 7/7/no gates; 716 Python and 84 VS Code tests, Pyright, Pylint, Bandit, audit, manifests and diff checks pass\. Live hook receipt and V1/data preservation remain unverified; goal active\. Prevent: bind proof to repo/profile/process; distinguish config, source tests, installed runtime and receipts; read back before completion\.
+
+- Future utility: Retrieve the concise user\-reported decision from Curator review\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:db249a08cb937af405ed5f546fc3ce8b2565a7662e308f4adace45ffef7dde5e -->
+<!-- curatormd-v2:sde:a20b0ac3ba36f54affa1155f585544b5ce19c1f378d345a031fd4cce576a97b9:end -->
+
+<!-- curatormd-v2:sde:cd945c9e482f6a3e09af369b8cfe04b6b8b4c1fd65296b5f1aa0daa3e399835b:start -->
+### Connect GPTMD’s gptmd\-coding Hermes profile to its existing CuratorMD V2 registration \(SDE candidate 3d36cb6404424e558635f447d81642c9\)
+
+- SDE: `3d36cb6404424e558635f447d81642c9`
+- Significance: 2 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-12T11:42:55+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md, persistence/LESSONS\-LEARNED\.md\.
+- Decision receipt: `50526ea040bb4d379a75228817708239`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `2848f63460e6695a2bcb9b77169974d33b23e4a00f58c80749d6a5b34093c90b`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `882902d9142e459ec6876bcde4a5381df0b57935a303076fe67339064b64c223`
+- Supporting facts SHA-256: `3f66f28f8359d1ea5d23278aae3040196798a987011accdf8b951ee57f81ea8b`
+- Evidence state SHA-256: `4e9d029d0e0521fa1f95219b1a95afa327690f85607eeb827ccaf3ecdccc2366`
+- Destination baseline SHA-256: `3d571c4c15edb7aeb9e321ceb55987908f772d45f1fe5cdcd0b354b3d05592b7`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-11-25T17:39:24+07:00`
+- Successfully completed: `unknown`
+- Problem / plan task: Connect GPTMD’s gptmd\-coding Hermes profile to its existing CuratorMD V2 registration and retire only its active CuratorMD V1 entrypoints\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-12T11:42:55+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Retrospective, owner\-reported Nov 13\-Dec 11 \(dev\-end unverified\): profile/config checks and source tests were treated as live GPTMD process proof; health from other projects was applied to GPTMD; missing Hermes trust context was confused with server failure and rejected write; active curatormd\_v2 profiles conflicted with a curator\_v2 hook template; installed Hermes lacked context injection; missing XDG/DBUS variables left probes unknown; an invalid disabled\-server override caused invalid transport; purge\-retry/review flags exceeded scope; event cursor/receipt was unchecked; goal/SDE completion occurred with gates open; consumer settings were mixed into Curator docs; V1 preservation was claimed without a hash baseline\. Repairs: fresh GPTMD profile, bridge\-scoped bus env, canonical hook, plugin 0\.1\.71 write\-only, health 7/7 in both profiles, durable processed/applied receipt, 716/92/84/35 tests and 8/8 lifecycle diagnostics\. V1 data still lacks hash comparison\.
+- 2026\-12\-11: Corrected the Hermes Core Curator hook template/README from legacy curator\_v2 to curatormd\_v2, matching both active GPTMD profiles; added an alias regression assertion\. Installed Codex plugin is 0\.1\.71 and its default route is write\-only \(no purge retry\)\. Fresh Hermes probe: GPTMD health 7/7 healthy, no gates\. GPTMD profile event hermes\-b25a580e4e077e46699107300af5f02f4c57753d5dc6f180a8334c5c850a82f9 for this goal is acknowledged once; Curator stores the same ID as processed/applied, cursor=1, payload scrubbed\. Tests: Curator 716/716; Hermes bridge/runtime/hook 92/92; VS Code health/status 84/84; Codex lifecycle 35/35; manifests valid\. Historical goal facts report V1 bindings retired and inbox/backups preserved; inbox files remain and no V1 paths changed this turn\. GPTMD evidence\.adapters is empty, so trusted current criterion evidence capture is not configured; leave the broader goal active\.
+- Owner\-reported outcome \(unverified\): Nov 13\-Dec 11 \(dev\-end date unverified\): I treated config/profile checks as GPTMD runtime proof; reused health across repos; mixed consumer settings with Curator system docs; used invalid disabled\-server config \(Codex: invalid transport\)\. Direct Codex MCP lacked Hermes trust, distinct from rejected fact\-write\. Alias/context fixes and source tests were mistaken for installed\-runtime adoption; an early goal\_finish/SDE claimed completion with gates open\. Event cursor/order and durable receipt went unchecked\. Repairs: scoped routing, gptmd\-coding\-fresh, matching curatormd\_v2 hook, user\-bus env to bridge, removed default purge\-retry, installed 0\.1\.71\. Today health is 7/7/no gates; 716 Python and 84 VS Code tests, Pyright, Pylint, Bandit, audit, manifests and diff checks pass\. Live hook receipt and V1/data preservation remain unverified; goal active\. Prevent: bind proof to repo/profile/process; distinguish config, source tests, installed runtime and receipts; read back before completion\.
+
+#### Lessons learned
+
+- Find this lesson when Curator health is unknown, a Hermes profile or bridge fails, or source tests are being treated as live GPTMD proof\.
+
+- Future utility: Find this lesson when Curator health is unknown, a Hermes profile or bridge fails, or source tests are being treated as live GPTMD proof\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+- `persistence/LESSONS-LEARNED.md`
+<!-- curatormd-v2:block-sha256:24c42ceddc201844ce3a62a140638cd42d6a5c3944d463c5947196ae18a445ea -->
+<!-- curatormd-v2:sde:cd945c9e482f6a3e09af369b8cfe04b6b8b4c1fd65296b5f1aa0daa3e399835b:end -->
+
+<!-- curatormd-v2:sde:55403b89f7d6ba14e4d9e1044d98aae478106ee6b3873361b38001160cee191a:start -->
+### Connect GPTMD’s gptmd\-coding Hermes profile to its existing CuratorMD V2 registration \(SDE candidate cbba0b8dc9ac49f799d0e615d6dabcd0\)
+
+- SDE: `cbba0b8dc9ac49f799d0e615d6dabcd0`
+- Significance: 2 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-12T11:45:50+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md, persistence/LESSONS\-LEARNED\.md\.
+- Decision receipt: `e0d5da47e1064d6cb5fa4944831ae911`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `07e0504a1db632349d00c299aeed60123c7ec3382ff6a078cf7a6a03d8576311`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `2c3f58e2725addcda84fcb552c4f39e70843e4627ba999c0ec711be24c8b1d9e`
+- Supporting facts SHA-256: `91d69091bf531b9a56ffa747f201c5566f3558202abb343531e1ce117c45c408`
+- Evidence state SHA-256: `6dc0077c39cd00d357f97f7d2993546eba289b8d0393fdc53cdece41419094c7`
+- Destination baseline SHA-256: `b3b61e77bc96a2919bcda573e1bc2b6138ca82a14056de3b854bda7a3b892442`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-11-25T17:39:24+07:00`
+- Successfully completed: `unknown`
+- Problem / plan task: Connect GPTMD’s gptmd\-coding Hermes profile to its existing CuratorMD V2 registration and retire only its active CuratorMD V1 entrypoints\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-12T11:45:50+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Retrospective, owner\-reported Nov 13\-Dec 11 \(dev\-end unverified\): profile/config checks and source tests were treated as live GPTMD process proof; health from other projects was applied to GPTMD; missing Hermes trust context was confused with server failure and rejected write; active curatormd\_v2 profiles conflicted with a curator\_v2 hook template; installed Hermes lacked context injection; missing XDG/DBUS variables left probes unknown; an invalid disabled\-server override caused invalid transport; purge\-retry/review flags exceeded scope; event cursor/receipt was unchecked; goal/SDE completion occurred with gates open; consumer settings were mixed into Curator docs; V1 preservation was claimed without a hash baseline\. Repairs: fresh GPTMD profile, bridge\-scoped bus env, canonical hook, plugin 0\.1\.71 write\-only, health 7/7 in both profiles, durable processed/applied receipt, 716/92/84/35 tests and 8/8 lifecycle diagnostics\. V1 data still lacks hash comparison\.
+- 2026\-12\-11: Corrected the Hermes Core Curator hook template/README from legacy curator\_v2 to curatormd\_v2, matching both active GPTMD profiles; added an alias regression assertion\. Installed Codex plugin is 0\.1\.71 and its default route is write\-only \(no purge retry\)\. Fresh Hermes probe: GPTMD health 7/7 healthy, no gates\. GPTMD profile event hermes\-b25a580e4e077e46699107300af5f02f4c57753d5dc6f180a8334c5c850a82f9 for this goal is acknowledged once; Curator stores the same ID as processed/applied, cursor=1, payload scrubbed\. Tests: Curator 716/716; Hermes bridge/runtime/hook 92/92; VS Code health/status 84/84; Codex lifecycle 35/35; manifests valid\. Historical goal facts report V1 bindings retired and inbox/backups preserved; inbox files remain and no V1 paths changed this turn\. GPTMD evidence\.adapters is empty, so trusted current criterion evidence capture is not configured; leave the broader goal active\.
+- 2026\-12\-11 continuation: GPTMD diagnostics now check project/checklist registration, both live profile routes, seven separate health dependencies, exact failed\-event metadata, durable receipt integrity, plugin parity, V1 inbox retention, and unchanged worktree bytes\. Eleven adversarial diagnostic tests pass\. Full npm run check passes 487 unit tests plus 66 browser, 44 encounter\-preflight, 10 viewport, and one mobile\-viewer test\. A temporary checklist\-ID rename correctly triggered project\-config\-stale and was reverted; Hermes then connected with trusted GPTMD context\. Health is degraded only by event 1761e174\-e491\-4768\-96fc\-c8d85d427675 \(fact\.recorded, EvidenceAdapterError, one attempt\)\. Its initial cause remains unproven; current evidence verification reruns the same diagnostic, which now exits nonzero on this retained failure, preventing that evidence from being revalidated\.
+- Owner\-reported outcome \(unverified\): Nov 13\-Dec 11 \(dev\-end date unverified\): I treated config/profile checks as GPTMD runtime proof; reused health across repos; mixed consumer settings with Curator system docs; used invalid disabled\-server config \(Codex: invalid transport\)\. Direct Codex MCP lacked Hermes trust, distinct from rejected fact\-write\. Alias/context fixes and source tests were mistaken for installed\-runtime adoption; an early goal\_finish/SDE claimed completion with gates open\. Event cursor/order and durable receipt went unchecked\. Repairs: scoped routing, gptmd\-coding\-fresh, matching curatormd\_v2 hook, user\-bus env to bridge, removed default purge\-retry, installed 0\.1\.71\. Today health is 7/7/no gates; 716 Python and 84 VS Code tests, Pyright, Pylint, Bandit, audit, manifests and diff checks pass\. Live hook receipt and V1/data preservation remain unverified; goal active\. Prevent: bind proof to repo/profile/process; distinguish config, source tests, installed runtime and receipts; read back before completion\.
+
+#### Lessons learned
+
+- Find when GPTMD Curator V2 health is unknown/degraded, profile\-list output is being treated as runtime proof, or evidence\-gated event handling stalls\.
+
+- Future utility: Find when GPTMD Curator V2 health is unknown/degraded, profile\-list output is being treated as runtime proof, or evidence\-gated event handling stalls\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+- `persistence/LESSONS-LEARNED.md`
+<!-- curatormd-v2:block-sha256:2ecd89222a115870d0d3b2c39fe78bf55f96320d297b8824ee4ccf3f0094d50d -->
+<!-- curatormd-v2:sde:55403b89f7d6ba14e4d9e1044d98aae478106ee6b3873361b38001160cee191a:end -->
+
+<!-- curatormd-v2:sde:b79d40cf16d54cb419ee77c66e64a2de49dd5d62eb4c0d425f2892812a2df875:start -->
+### Implement a complete fictional patient canon and elicitation\-based
+
+- SDE: `ef5ffdd8d05241baa2059b8bb1587b00`
+- Significance: 4 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T00:37:11+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `dd24f29f3dfb411fbc96f798eadace05`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `83ccef2a6e0a4211d39d6a6d7f7c167ba77d5db4bf9d1f030cfa35ead193b0f4`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `1c2feb72b0e95d050de8078e56fd45465592eb7da320e1f04cb417bdaf39f59b`
+- Supporting facts SHA-256: `661506f3d30ebbf6825f90889d38e3c19f9dac2f4e560a8d6c8e33fc46c00404`
+- Evidence state SHA-256: `a2ce31ae483f4399b75ca2a9ddb43620ac50fceb5545afbce54aa03719114dfd`
+- Destination baseline SHA-256: `6214f5925da201d2544f9f83732019bb0e065f55511c612d4dcfa810f8157ecd`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-15T23:28:32+07:00`
+- Successfully completed: `2026-12-15T23:33:59+07:00`
+- Problem / plan task: Implement a complete fictional patient canon and elicitation\-based answers for unmatched learner questions\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T00:37:11+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Implemented schema 11/patient\-scenario prompt v24 for a fully authored canon, including distinct identity/self\-description, baseline demeanor, and functional\-impact records\. Patient\-turn v18 receives the full canon and can answer unmatched questions consistently while preserving learner elicitation\.
+- Updated the strict patient\-profile catalog validator to accept the whole\-person inventory and assert parity with canonical runtime field lists; added schema, prompt, projection, and catalog regression coverage\.
+
+- Future utility: Use this record when extending patient profile fields, generation prompts, turn responses, and strict catalog parity so these contracts stay aligned\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:f70d516193b1aa2f16a2967a58bb17e92bed037e40a6734b5dbe26a7c4bda929 -->
+<!-- curatormd-v2:sde:b79d40cf16d54cb419ee77c66e64a2de49dd5d62eb4c0d425f2892812a2df875:end -->
+
+<!-- curatormd-v2:sde:d05ab673b143b6aa2d3beeaf246a2aaa21d8540a4f50734e7057da8b46eda336:start -->
+### Review and harden idempotency for GPTMD's main user\-facing
+
+- SDE: `c31966a075d74e0284378414bde1498e`
+- Significance: 4 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T00:42:00+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `1af125c78d9b4f5abe5ba8dbb31cde3a`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `20baec064e6787420f4b18cc867052e6955a4e815ace26a3d11d0dd7e295a2ec`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `a85c76d82973fe6298701c15e5ed01c6cc96debb484435b8f61750c9644e5da8`
+- Supporting facts SHA-256: `eed73725559480aa06d9337031135d9ebbb23b7dc00399ae8a5de4ba7131d86c`
+- Evidence state SHA-256: `598a4cd59b6c0c4adf6a578d59dde696950a0e8df172e9f7a6193e8b378c2010`
+- Destination baseline SHA-256: `1c6e03de1d1236c3d6435e22080d6784ba64e104a1d9ee476b030b9d82002dfa`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-15T23:34:53+07:00`
+- Successfully completed: `2026-12-15T23:51:27+07:00`
+- Problem / plan task: Review and harden idempotency for GPTMD's main user\-facing operations so retries do not duplicate side effects or lose the original result\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T00:42:00+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Closed a browser retry gap in session creation: the opaque Idempotency\-Key now survives a page reload in per\-tab sessionStorage, is reused by a fresh API composable after a lost response, and is removed after a valid create response\. If browser storage is unavailable, same\-page retries retain the existing in\-memory key\. Regression coverage exercises the fresh\-composable retry\.
+
+- Future utility: Use this when changing session creation, browser reload/recovery, and retry behavior; the server scopes hashed keys to owner identity and rejects changed requests under an existing key\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:b1108c5d286c21f77fddc57ff8c4e3bbbc272a07b799e37bbf2afb43173d29bb -->
+<!-- curatormd-v2:sde:d05ab673b143b6aa2d3beeaf246a2aaa21d8540a4f50734e7057da8b46eda336:end -->
+
+<!-- curatormd-v2:sde:695dcf643d90a914a4c35ad5d7404d99d7ad17a6fd76724f2836427d20f9e9f7:start -->
+### Review and harden GPTMD's browser microphone, cookie,
+
+- SDE: `4c1719f2f50d41d7b9b1c04da18b94d8`
+- Significance: 1 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T00:42:24+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `b0ff282f3c9c4edca7ab41babfb0132b`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `6741102c5711586abeed3e1dc81a4cb9be9eda58fa603c7fa3458b215ac5ff57`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `509d02826c5fcebfef1ddfcbe5e718ec8e1accf89b73ab3f9894d7eaa4ed88a6`
+- Supporting facts SHA-256: `0e27d90f082184a2c9ef2d87033ffcc3084e3a617a9e52c550595f52046002a3`
+- Evidence state SHA-256: `98b9a11daaa31276a212ffb12463fb5d86d98e3347855a797fe68f09548064de`
+- Destination baseline SHA-256: `ee96fdbfe347d526ac24ab37eb931c23596890dd3395f053e7047e0c46402ec4`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-15T23:51:55+07:00`
+- Successfully completed: `2026-12-15T23:53:59+07:00`
+- Problem / plan task: Review and harden GPTMD's browser microphone, cookie, and local\-storage behavior so user permissions and browser restrictions are handled clearly without breaking transcript access or retry recovery\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T00:42:24+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Verified browser permission/storage boundaries and added regression coverage for storage denial: microphone access is requested only after explicit transcription consent; denial, missing\-device, and unavailable\-device paths retain transcript access; theme preference uses a cookie; the app does not request persistent browser storage or put account/encounter content in localStorage\. The opaque session retry key is confined to sessionStorage, and storage exceptions retain same\-page retry behavior\.
+
+- Future utility: Consult this when changing encounter preflight, mic permissions, theme cookies, or browser\-side retry state; the app intentionally avoids storing account and encounter records in localStorage\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:1c76d127891de21524da10ef967390eca06acfd439c5dd5fd31b52a6656f74fe -->
+<!-- curatormd-v2:sde:695dcf643d90a914a4c35ad5d7404d99d7ad17a6fd76724f2836427d20f9e9f7:end -->
+
+<!-- curatormd-v2:sde:3cdbbca373a24e25b27f3bc8856809551cbc2f328dbfc3391603a61d6277ba4b:start -->
+### Review and harden GPTMD learner/patient turn\-taking so input
+
+- SDE: `e90b08fc08994bf59cdca166213f3bb9`
+- Significance: 1 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T01:10:31+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `93e92c5b1ee34b7fba657534eb3874a0`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `50a2a9fc81c0d81ef1e0a512e34e7ca901f4a46ac44b5db661825bbbe84359e8`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `67e3659b7dc61967e66846c707b7654c88965526d001d5d49d6cf45e69b333af`
+- Supporting facts SHA-256: `b4d3e7f2091797da3495d2006bc33b5f5c45335606dda8231b2e482dfe6dee9f`
+- Evidence state SHA-256: `00375d36a14a490b0048c4dbc688694fa655cb9ec35c24ff6e905352d58a19d1`
+- Destination baseline SHA-256: `def41727a42dd5bd3bcd74cce6b110861edfc173c4372eaab4d68844350a8f4e`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-15T23:54:46+07:00`
+- Successfully completed: `2026-12-15T23:59:01+07:00`
+- Problem / plan task: Review and harden GPTMD learner/patient turn\-taking so input is accepted only on the learner turn, patient responses do not overlap, and retries or interruptions preserve one coherent exchange\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T01:10:31+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Added a held\-response browser regression for turn\-taking\. It verifies the voice microphone track is disabled immediately after the finalized learner turn is dispatched, while the patient API response is still pending; existing pending\-state gates and retry identity remain in effect\. The shared VoiceTurnBuffer callback already stops recognition before dispatch, so no production behavior change was needed\.
+
+- Future utility: Use this test and the VoiceTurnBuffer handoff when modifying microphone turn\-taking, pending request handling, or patient response playback\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:a9c56ecbd2c642e132ea496de622d1f2108aae1a162e9240ed7bf171b79228ce -->
+<!-- curatormd-v2:sde:3cdbbca373a24e25b27f3bc8856809551cbc2f328dbfc3391603a61d6277ba4b:end -->
+
+<!-- curatormd-v2:sde:caa37d682da0c56d13850e2ac10a0d011e9c214ac0f817c8dcd4024f7a43b73e:start -->
+### Review and harden the patient scenario creation pipeline
+
+- SDE: `74d7c94bc5364b9282e09ab5cc676213`
+- Significance: 4 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T01:11:21+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `945f3750ea8b4c3490f0f6b8354ec1be`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `372d22b750cc00fa1edb12c6906e8b841a8b36da8ea8d91e1fb2289dee8d1732`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `54c4c0c3b8a15f3e45940bc641620fc273e8b703ef536fbefaf25e460cd3be87`
+- Supporting facts SHA-256: `be8d21e2ec0286a5aa36d3ce84ee2cf5a5ee0e82133d318315ba92a34f2232c8`
+- Evidence state SHA-256: `3bf0f75deef6606511680cb13a796f768d9016069887c9d86668d3e13f34b996`
+- Destination baseline SHA-256: `d469f7e8b09c5fbd4fdfa00e4e872f58cf7c66a39798a2ab9de95402a9861458`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-15T23:59:31+07:00`
+- Successfully completed: `2026-12-16T00:19:33+07:00`
+- Problem / plan task: Review and harden the patient scenario creation pipeline for the educator\-approved whole\-person canon, consistent scenario\-specific cultural/context fields, and reliable generated\-profile validation\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T01:11:21+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- OpenAI scenario generation now validates provider output against the schema pinned to the requested prompt version, so incomplete v23 output cannot pass as v24; added retry regression coverage and made legacy fixtures match their pinned schema\.
+
+- Future utility: Use when changing prompt\-version dispatch, generated\-profile validation, or legacy scenario compatibility\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:9a8a93d2a655a4b81c7bea34f519cf0f410bc05b38e90caacde3f017b25d81b9 -->
+<!-- curatormd-v2:sde:caa37d682da0c56d13850e2ac10a0d011e9c214ac0f817c8dcd4024f7a43b73e:end -->
+
+<!-- curatormd-v2:sde:204a4636d690a9cc43d176f8f06dfa89ec70b813ce22c09cae8b308aa46b2cac:start -->
+### Review and harden maintenance of generated patient scenarios
+
+- SDE: `6c0c9d125694420597d34d5b03eb0060`
+- Significance: 4 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T01:12:28+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `799fb9e4b38644f5a425ac733a63717f`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `bc6bcb67f4e009303b334920806c869d0ccb2263104bd27f3b3a80226c1cdaa7`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `d1c34f2f97de0f7adbf7c32d4bd0eec72dbf8b1b0bc58175eb373b02141d2f39`
+- Supporting facts SHA-256: `2ec04fd41ab2b06bebd32ec63172026e72bd697fbb90337506c07618e622171c`
+- Evidence state SHA-256: `792aa7416f38f97f74beade6993c1e3ba6ed9e2d904e8feb4b0101f5106fa384`
+- Destination baseline SHA-256: `0bca4f679eca255eca4d770d9494368d7e8d81c9fa61f16b2f094d5a80071928`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-16T00:22:11+07:00`
+- Successfully completed: `2026-12-16T00:36:59+07:00`
+- Problem / plan task: Review and harden maintenance of generated patient scenarios so the complete fictional canon remains consistent across session persistence, versioning, retries, and retrieval\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T01:12:28+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- PostgreSQL\-to\-Redis scenario recovery now checks that saved prompt, schema, and policy pins are supported and compatible before parsing or restoring the private profile, matching the setup\-time gate; added a regression that rejects mismatched pins before Redis restore\.
+
+- Future utility: Use when changing scenario recovery, schema migrations, or prompt/schema version compatibility\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:97458bc738595905015385d06852a3a048d93d0a258baf5f4e040d108d832b5b -->
+<!-- curatormd-v2:sde:204a4636d690a9cc43d176f8f06dfa89ec70b813ce22c09cae8b308aa46b2cac:end -->
+
+<!-- curatormd-v2:sde:ed843d2e8e6efc372dc7b4e4ca043eba6b8773e213708034f9a4d2c6f8b0f81f:start -->
+### Ensure fictional patient replies express each scenario's complete
+
+- SDE: `3d5d0eaad2d346d8af089765bf035c75`
+- Significance: 4 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T01:13:12+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `f526f4d8a3064b7bb6fcc701160f6593`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `54e912847a351eac5ce1c35e44a645805c999ab06359ee30e74c262be766c3f0`
+- Project config SHA-256: `72306a9bae43ef09fbdc793318dc1addac8f599c2c65114ba9441147ad6b1c60`
+- Draft SHA-256: `2371795ae89b8206993d4154cbfc6e748ef6cdccbf204bcc51b416d25834e208`
+- Supporting facts SHA-256: `860d711cd6d64ea97e4b09fda26237fe20f063694d56cfcb6b5ac9cbf9bc5b59`
+- Evidence state SHA-256: `e8891d24e6b35e7f680dbd2bbfc67844715b081954a072fd4783c66dde75e4b7`
+- Destination baseline SHA-256: `e94ed7201f5ac837e4f726ea33107a71fb16a732d3e9120aaaf10b8a32278b52`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-16T00:37:46+07:00`
+- Successfully completed: `2026-12-16T00:52:25+07:00`
+- Problem / plan task: Ensure fictional patient replies express each scenario's complete private canon and individualized response style consistently across learner turns, including novel questions and sensitive topics\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T01:13:12+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Anthropic patient turns pinned to v18 now receive the complete patient\-known history, patient beliefs, and pain canon like OpenAI turns, so unmatched questions can use the profile totality\. Matched\-topic summaries remain scoped to the latest question, clinician\-only diagnosis/exam/test data stay excluded, and older pinned prompts retain their prior projection\.
+
+- Future utility: Use when updating current patient\-turn prompts, provider projections, or profile\-grounded answers to unmatched learner questions\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:d434130f3dc8df469bd42cbece4e48211c2427a01dafe28b5b94bf29fce2df93 -->
+<!-- curatormd-v2:sde:ed843d2e8e6efc372dc7b4e4ca043eba6b8773e213708034f9a4d2c6f8b0f81f:end -->
+
+<!-- curatormd-v2:sde:e4dfd43fff7e54adcfc83a8081b97aff319798370ac4de9b5e7e81f4d1c64bb0:start -->
+### Run the current fictional patient\-turn evaluation cases so
+
+- SDE: `d5b2ee77413b41db941d3860907f52b8`
+- Significance: 4 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T15:23:58+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `5e46cf84c8624ac49fb5babd9bd052fd`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `3b0a7a578c0ccc656e427a52f8626921076cc669002a100e74cae0713ea8ba50`
+- Project config SHA-256: `0bda1da77fc081bc021abb682ff286fe3a710d7992afd7b3e2d154568ef99c15`
+- Draft SHA-256: `be00a692bcac70440f0dcd315591df2bfb5a057c3baadc720a83cf032cf0a24e`
+- Supporting facts SHA-256: `764fce11019393fa9afcbe498b858645591c24a8152271d893d8bc0611ffdcb5`
+- Evidence state SHA-256: `d3641b44f2bd9dd25b598008979f48749dc788e2135651c92b2f792b45dc51a1`
+- Destination baseline SHA-256: `7d98efb480165bf4c65464f3831f035465aebaf925e9809a9814530a058b3aea`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-16T00:55:17+07:00`
+- Successfully completed: `2026-12-16T01:30:09+07:00`
+- Problem / plan task: Run the current fictional patient\-turn evaluation cases so the educator\-owner can review behavioral evidence for prompt v18 with complete schema\-11 profiles\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T15:23:58+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Added patient\-turn prompt v19 to keep social\-interaction preferences from broadening the asked history topic; kept v18 instructions pinned and full\-canon projection supported; made the live review runner retain bounded case failures and cleanup outcomes\. Added regression coverage and the current v19 review record\.
+- Completed the guarded synthetic patient\-turn v19 review: 18 cases plus two trauma follow\-ups passed output validation; the runner recorded all 18 Conversation deletions and zero cleanup failures\. Recorded model, prompt/schema/policy versions, compact deidentified outputs, and estimated $0\.01114952 cost in docs/patient\-individuality\-evaluation\.md\. The full project check passed with 519 unit tests and all configured browser/mobile suites; behavioral owner ratings remain pending\.
+
+- Future utility: Use this when changing patient\-turn prompts or reviewing mismatched\-field validation failures; preserve historical prompt pins and continue requiring learner elicitation\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:60c480bf2fcab8dc25f55c73c43656a39ba486d663d2df9d2207733e3ef84558 -->
+<!-- curatormd-v2:sde:e4dfd43fff7e54adcfc83a8081b97aff319798370ac4de9b5e7e81f4d1c64bb0:end -->
+
+<!-- curatormd-v2:sde:5d841b19d66f21eb8a3f4983a7199bf50d95e0f30f19205425b60bc7ed7193bb:start -->
+### Update the modernization checklist to identify patient\-turn prompt
+
+- SDE: `622311a83ad54410ae2579264bced7ca`
+- Significance: 1 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T15:45:27+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `68c91e43c8f649d788ff4ddb18acce7c`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `9c92e8147aae8fc430575b45da41ab91fd628acc27af8ab508d762577ae6a611`
+- Project config SHA-256: `0bda1da77fc081bc021abb682ff286fe3a710d7992afd7b3e2d154568ef99c15`
+- Draft SHA-256: `0f4c40b2f40114673545f2b0eedebf9e02e95f583c6e8ebc166478bdb3e7a58d`
+- Supporting facts SHA-256: `0b312321bb1335c4bd903795a2926a21dff3319f7a8b4a68a8f4911889a80363`
+- Evidence state SHA-256: `492717c9eb5a3f5b822b3d41a4acff6f55f543fb862e415fa11b612842384743`
+- Destination baseline SHA-256: `edc8439e03e30e6ecfb34989dac25150c4d338bbd58002b628e5b1d285dbbb14`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-16T01:33:08+07:00`
+- Successfully completed: `2026-12-16T01:36:09+07:00`
+- Problem / plan task: Update the modernization checklist to identify patient\-turn prompt v19 as current while preserving historical pins and open evaluation gates\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T15:45:27+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Updated modernization checklist node s08 and its verification header to identify patient\-turn prompt v19 as current, preserve v18 pinned\-session support, and leave live v24 scenario generation and educator ratings open\. Document\-only checks passed: s08 is unique, its cross\-document wording matches the runtime version, all 36 relative links resolve, and git diff \-\-check is clean; no application tests were run for this documentation sync\.
+
+- Future utility: Consult this when reading s08 to identify current versus pinned patient\-turn prompts and the evidence still required for v24 scenario generation and educator rating\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:87eb6dd1690277b0c3aa3dd5da98578f762d309190cc025f3cf4a31ee96ef2fe -->
+<!-- curatormd-v2:sde:5d841b19d66f21eb8a3f4983a7199bf50d95e0f30f19205425b60bc7ed7193bb:end -->
+
+<!-- curatormd-v2:sde:789ce36ab88379a203cdf23f4010f4dea3cd28d9ef75ff20fd9440a5f9079494:start -->
+### Make the isolated live setup verifier cover current
+
+- SDE: `9eb502d29b004e479efe9f630a3d6be6`
+- Significance: 4 / 5
+- Significance use: guides future compression, summarization, archiving, and culling decisions.
+- Decision: approved
+- Reviewed: `2026-12-19T15:46:47+07:00`
+- Reviewer: `local-uid:1000`
+- Review rationale: Owner approved the SDE entry for persistence/HISTORY\.md\.
+- Decision receipt: `b17fa742550d410d93a5d5bcd17544fd`
+- Project ID: `gptmd`
+- Receipt binding SHA-256: `a5965ee3fc13b3512ccbf58b051120bdff1986b22e1c5bbe58deb844b25dd77b`
+- Project config SHA-256: `0bda1da77fc081bc021abb682ff286fe3a710d7992afd7b3e2d154568ef99c15`
+- Draft SHA-256: `6b08416c4bc38ff8053c25a0f5264e63b5437844c04d03c8f3917bff30448752`
+- Supporting facts SHA-256: `079e47de1c448ec9ce0cb61e6114b80d72f42d952820a09acf280e3b70983831`
+- Evidence state SHA-256: `e249f3577a2458b03873a54be10edefe3902996dfffaa4fd3712afc4ba67d27f`
+- Destination baseline SHA-256: `9a711c2180421c1ed9bbebcf44a5df6896f2ce7e71a02b7e2a2577c13ebfa660`
+- Artifact inventory SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Dependency map SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+- Task started: `2026-12-16T01:38:01+07:00`
+- Successfully completed: `2026-12-16T02:05:44+07:00`
+- Problem / plan task: Make the isolated live setup verifier cover current patient\-scenario prompt v24/schema 11 complete\-canon generation instead of the obsolete schema\-9 contract\.
+- Cleanup authorization reviewer: `local-uid:1000`
+- Cleanup authorization time: `2026-12-19T15:46:47+07:00`
+- Cleanup manifest SHA-256: `4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`
+
+#### Completed successfully
+
+- Replaced the live\-loop verifier's schema\-9 assertion with current v24/schema\-11 strict complete\-canon validation and added regression coverage rejecting unknown context\. A single isolated synthetic gpt\-6\-luna setup passed complete\-canon validation; same\-key setup/session/turn idempotency and two\-turn restoration passed\. Provider conversation cleanup reported zero failures; the temporary Redis container was stopped and PostgreSQL inventory found zero gptmd\_live\_setup\_\* databases\. No profile or transcript was retained\. Full npm run check passed: 521 unit, 66 browser, 49/52 preflight \(3 expected skips\), 10 mobile\-viewer, and 1 mobile\-viewer\-tool test; API/schema/production build checks passed\. The current Curator repository\_test evidence capture is unavailable \(null\), so this fact records observed work but does not independently attest the open criterion\.
+
+- Future utility: When schema drift or unknown whole\-person context recurs, use the strict complete\-context schema and current\-scenario reviewer; distinguish a single live synthetic profile from broad behavior or educator\-rated quality\.
+
+#### Approved persistence destinations
+
+- `persistence/HISTORY.md`
+<!-- curatormd-v2:block-sha256:d8d518c01a0422dd2f4b8ec5f8bbd52f4e4a218e2a0995d7a6d390b527de02da -->
+<!-- curatormd-v2:sde:789ce36ab88379a203cdf23f4010f4dea3cd28d9ef75ff20fd9440a5f9079494:end -->

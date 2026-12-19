@@ -1,17 +1,20 @@
 import { EventEmitter } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
-import WebSocket from 'ws'
 import { parseRealtimeAudioDurationUsageEvent } from '../../services/api/src/realtime-transcription-usage.ts'
 import { createRealtimeTranscriptionUsageObserver } from '../../services/api/src/realtime-transcription-usage-observer.ts'
 
+const SOCKET_CONNECTING = 0
+const SOCKET_OPEN = 1
+const SOCKET_CLOSED = 3
+
 class FakeSocket extends EventEmitter {
-  readyState = WebSocket.CONNECTING
+  readyState = SOCKET_CONNECTING
   terminate = vi.fn(() => {
-    this.readyState = WebSocket.CLOSED
+    this.readyState = SOCKET_CLOSED
     this.emit('close')
   })
   close = vi.fn(() => {
-    this.readyState = WebSocket.CLOSED
+    this.readyState = SOCKET_CLOSED
     this.emit('close')
   })
 }
@@ -39,7 +42,7 @@ describe('Realtime transcription provider usage', () => {
 
   it('attaches with server credentials and persists provider usage from the sideband only', async () => {
     const socket = new FakeSocket()
-    const connect = vi.fn(() => socket as unknown as WebSocket)
+    const connect = vi.fn(() => socket as never)
     const onUsage = vi.fn().mockResolvedValue(undefined)
     const onDisconnect = vi.fn().mockResolvedValue(undefined)
     const observer = createRealtimeTranscriptionUsageObserver('server-secret', connect)
@@ -48,7 +51,7 @@ describe('Realtime transcription provider usage', () => {
       'wss://api.openai.com/v1/realtime?call_id=rtc_call_1',
       { headers: { Authorization: 'Bearer server-secret' } }
     )
-    socket.readyState = WebSocket.OPEN
+    socket.readyState = SOCKET_OPEN
     socket.emit('open')
     const stop = await opening
 
@@ -67,7 +70,7 @@ describe('Realtime transcription provider usage', () => {
 
   it('rejects a call when the sideband closes before it opens', async () => {
     const socket = new FakeSocket()
-    const observer = createRealtimeTranscriptionUsageObserver('server-secret', () => socket as unknown as WebSocket, 100)
+    const observer = createRealtimeTranscriptionUsageObserver('server-secret', () => socket as never, 100)
     const opening = observer('rtc_call_1', vi.fn(), vi.fn())
     socket.emit('close')
     await expect(opening).rejects.toThrow('closed before connecting')

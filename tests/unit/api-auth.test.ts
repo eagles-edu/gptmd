@@ -43,7 +43,11 @@ describe('Supabase access-token verification', () => {
       jwksUrl: `http://127.0.0.1:${address.port}/auth/v1/.well-known/jwks.json`
     })
 
-    expect(principal).toEqual({ subjectId: 'supabase-user-uuid', email: 'employee@example.test' })
+    expect(principal).toMatchObject({
+      subjectId: 'supabase-user-uuid',
+      email: 'employee@example.test',
+      expiresAt: expect.any(Number)
+    })
   })
 })
 

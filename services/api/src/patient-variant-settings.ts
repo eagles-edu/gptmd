@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { Pool } from 'pg'
 
@@ -78,11 +77,6 @@ export const PatientVariantSettingsSchema = z.object({
       (voice.volume !== null && (voice.volume < 0 || voice.volume > 1)) || !voice.fallbackVoiceId) {
       context.addIssue({ code: 'custom', path: ['variants', index, 'voice'], message: 'Approved settings require a supported voice and bounded playback values' })
     }
-    for (const [trait, selection] of Object.entries(variant.variability)) {
-      if (selection.allowedValues.length === 0) {
-        context.addIssue({ code: 'custom', path: ['variants', index, 'variability', trait], message: 'Approved settings require at least one educator-selected value per trait' })
-      }
-    }
   })
 })
 
@@ -118,13 +112,6 @@ export type PatientVariantPresentationSettings = z.infer<typeof PatientVariantPr
 export interface VariantPersonaProfile {
   dateOfBirth: string
   bodyType: 'average' | 'heavy'
-  persona: {
-    mood: string
-    maturity: string
-    verbosity: string
-    educationLevel: string
-    willingnessToDisclose: string
-  }
 }
 
 export function derivePatientVariantKey(
@@ -148,15 +135,10 @@ export function derivePatientVariantKey(
   return `${ageBand}-${bodyType}` as typeof PATIENT_VARIANT_KEYS[number]
 }
 
-function selectAllowedValue(seed: string, variantKey: string, trait: string, values: string[]): string {
-  const digest = createHash('sha256').update(`${seed}\0${variantKey}\0${trait}`).digest()
-  return values[digest.readUInt32BE(0) % values.length]!
-}
-
 export function applyApprovedPatientVariantSettings<T extends VariantPersonaProfile>(
   profile: T,
   asOf: Date,
-  scenarioSeed: string,
+  _scenarioSeed: string,
   settings: PatientVariantSettings
 ): { profile: T; presentationSettings: PatientVariantPresentationSettings } {
   const validated = PatientVariantSettingsSchema.parse(settings)
@@ -164,18 +146,8 @@ export function applyApprovedPatientVariantSettings<T extends VariantPersonaProf
   const variantKey = derivePatientVariantKey(profile.dateOfBirth, profile.bodyType, asOf)
   const variant = validated.variants.find((candidate) => candidate.variantKey === variantKey)
   if (!variant) throw new Error(`Approved settings are missing portrait variant ${variantKey}.`)
-  const allowed = variant.variability
-  const updatedProfile = {
-    ...profile,
-    persona: {
-      ...profile.persona,
-      mood: selectAllowedValue(scenarioSeed, variantKey, 'mood', allowed.mood.allowedValues),
-      maturity: selectAllowedValue(scenarioSeed, variantKey, 'maturity', allowed.maturity.allowedValues),
-      verbosity: selectAllowedValue(scenarioSeed, variantKey, 'verbosity', allowed.verbosity.allowedValues),
-      educationLevel: selectAllowedValue(scenarioSeed, variantKey, 'educationLevel', allowed.educationLevel.allowedValues),
-      willingnessToDisclose: selectAllowedValue(scenarioSeed, variantKey, 'willingnessToDisclose', allowed.willingnessToDisclose.allowedValues)
-    }
-  }
+  // Keep old per-portrait trait lists readable, but never assign personality or communication traits by age/body key.
+  const updatedProfile = profile
   const presentationSettings = PatientVariantPresentationSettingsSchema.parse({
     variantKey,
     settingsRevision: validated.revision,

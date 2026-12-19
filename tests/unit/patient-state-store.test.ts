@@ -54,15 +54,22 @@ function createAtomicJsonRedis(): ReturnType<typeof createJsonRedis> & {
     if (command[0] === 'EVAL' && command[2] === '4') {
       const session = redis.documents.get(command[3]!) as { state: { currentTurnSequence: number } }
       const retryMapKey = command[5]!
-      const retryField = `${retryMapKey}:${command[13]}`
+      const retryField = `${retryMapKey}:${command[14]}`
       const prior = retryRecords.get(retryField)
       if (prior) return ['duplicate', prior]
       if (session.state.currentTurnSequence !== Number(command[7])) return ['conflict']
       redis.documents.set(command[3]!, JSON.parse(command[11]!))
-      redis.documents.set(command[4]!, JSON.parse(command[12]!))
-      retryRecords.set(retryField, command[14]!)
+      const patient = redis.documents.get(command[4]!) as {
+        state: unknown
+        acceptedTurns: unknown[]
+        profile: unknown
+        setupProjection: unknown
+      }
+      patient.state = JSON.parse(command[12]!)
+      patient.acceptedTurns.push(JSON.parse(command[13]!))
+      retryRecords.set(retryField, command[15]!)
       events.push(...JSON.parse(command[10]!) as string[])
-      return ['accepted', command[14]!]
+      return ['accepted', command[15]!]
     }
     return handleJson(command)
   })
@@ -228,7 +235,7 @@ describe('Redis patient state store', () => {
       phase: 'history', learnerModality: 'typed',
       versions: {
         promptVersion: 'patient-turn-prompt-v10', modelVersion: 'gpt-6-luna',
-        schemaVersion: 4, policyVersion: 'patient-turn-policy-v10', rubricVersion: null
+        schemaVersion: 4, policyVersion: 'patient-turn-policy-v11', rubricVersion: null
       },
       learnerMessage: 'What brings you in?', patientResponse: 'I have pelvic pain.',
       patientReportedFacts: [], historyCoverage: [], disclosedHistoryFields: [],
@@ -250,14 +257,19 @@ describe('Redis patient state store', () => {
       .filter((command) => command[0] === 'EVAL' && command[2] === '4')
     expect(turnCommitCommands).toHaveLength(2)
     const commitCommand = turnCommitCommands[0]!
+    expect(commitCommand[1]).toContain("redis.call('JSON.ARRAPPEND', KEYS[2], '$.acceptedTurns', ARGV[7])")
     expect(commitCommand[1]).toContain("redis.call('JSON.SET', KEYS[1], '$', ARGV[5])")
-    expect(commitCommand[1]).toContain("redis.call('JSON.SET', KEYS[2], '$', ARGV[6])")
-    expect(commitCommand[1]).toContain('redis.call(\'HSET\', KEYS[3], ARGV[7], ARGV[8])')
+    expect(commitCommand[1]).toContain("redis.call('JSON.SET', KEYS[2], '$.state', ARGV[6])")
+    expect(commitCommand[1]).toContain('redis.call(\'HSET\', KEYS[3], ARGV[8], ARGV[9])')
     expect(commitCommand[1]).toContain("redis.call('XADD', KEYS[4], '*', 'event', streamEvent)")
     expect(JSON.parse(commitCommand[10]!).map((event: string) => JSON.parse(event).eventType))
       .toEqual(['accepted_turn', 'disclosure'])
-    expect(commitCommand[13]).toBe('t:turn-1')
-    expect(JSON.parse(commitCommand[14]!)).toEqual({
+    expect(JSON.parse(commitCommand[12]!)).toMatchObject({
+      status: 'active', currentTurnSequence: 1
+    })
+    expect(JSON.parse(commitCommand[13]!)).toEqual({ ...turn, provider: 'openai' })
+    expect(commitCommand[14]).toBe('t:turn-1')
+    expect(JSON.parse(commitCommand[15]!)).toEqual({
       turnId: 'turn-1', sequence: 1, patientResponse: 'I have pelvic pain.'
     })
     expect(redis.events).toHaveLength(2)
@@ -271,7 +283,9 @@ describe('Redis patient state store', () => {
     })
     expect(recordTiming).toHaveBeenCalledWith('turn', expect.any(Number))
     expect(await store.read(sessionId)).toMatchObject({
-      state: { status: 'active', currentTurnSequence: 1 }, acceptedTurns: [turn]
+      state: { status: 'active', currentTurnSequence: 1 }, acceptedTurns: [turn],
+      profile: expect.objectContaining({ fullName: 'Ari Nguyen' }),
+      setupProjection: expect.objectContaining({ fullName: 'Ari Nguyen' })
     })
   })
 })
