@@ -43,7 +43,15 @@ export default defineConfig({
     },
     {
       name: 'firefox-preflight',
-      use: { ...devices['Desktop Firefox'] }
+      use: {
+        ...devices['Desktop Firefox'],
+        launchOptions: {
+          firefoxUserPrefs: {
+            'media.navigator.streams.fake': true,
+            'media.navigator.permission.disabled': true
+          }
+        }
+      }
     },
     {
       name: 'webkit-preflight',

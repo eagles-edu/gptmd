@@ -485,8 +485,8 @@ test('microphone denial and missing-device errors preserve transcript access', a
   expect(await page.evaluate(() => (window as Window & { __permissionTestRequestCount?: number }).__permissionTestRequestCount)).toBe(5)
 })
 
-test('Chromium loops a virtual microphone through WebRTC and auto-sends a transcript', async ({ page, browserName }) => {
-  test.skip(browserName !== 'chromium', 'This permission path uses Chromium’s virtual audio device.')
+test('Chromium and Firefox loop a virtual microphone through WebRTC and auto-send a transcript', async ({ page, browserName }) => {
+  test.skip(browserName === 'webkit', 'This Linux Playwright WebKit runtime has no virtual audio input.')
   test.setTimeout(60_000)
   const sessionId = 'g'.repeat(43)
   const submittedTurns: Array<{ turnId: string; text: string; modality: string }> = []
@@ -540,7 +540,9 @@ test('Chromium loops a virtual microphone through WebRTC and auto-sends a transc
       }
     })
   })
-  await page.context().grantPermissions(['microphone'], { origin: preflightOrigin })
+  if (browserName === 'chromium') {
+    await page.context().grantPermissions(['microphone'], { origin: preflightOrigin })
+  }
   await page.route('**/api/account/tenants', (route) => route.fulfill({
     status: 200,
     contentType: 'application/json',
@@ -647,7 +649,7 @@ test('Chromium loops a virtual microphone through WebRTC and auto-sends a transc
     trackGroups: (window as Window & { __capturedTrackGroups?: MediaStreamTrack[][] }).__capturedTrackGroups
       ?.map((group) => group.map((track) => track.readyState))
   }))
-  expect(captureEvidence.permission).toBe('granted')
+  expect(captureEvidence.permission).not.toBe('denied')
   expect(captureEvidence.audioInputs).toBeGreaterThan(0)
   expect(captureEvidence.trackGroups).toEqual([['ended']])
 
